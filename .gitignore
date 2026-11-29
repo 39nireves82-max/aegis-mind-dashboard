@@ -15,4 +15,13 @@ __pycache__/
 # Temporäre Daten & Backups
 *.bak
 *.tmp
-users_backup*/signals/  
+users_backup*/
+signals/  
+# Ausnahmen für Starter-Kit-Vorlagen
+!.env.example
+
+# Lokale Patch-Werkzeuge & Diffs
+patch_template.py
+apply_patch*.py
+*.diff
+*.rej

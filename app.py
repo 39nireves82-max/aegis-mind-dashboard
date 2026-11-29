@@ -9007,6 +9007,17 @@ with tab_fleet:
         except (TypeError, ValueError):
             return default
 
+    def _parse_optional_float(val):
+        try:
+            if val is None or pd.isna(val):
+                return None
+            f_val = float(val)
+            if pd.isna(f_val) or not np.isfinite(f_val):
+                return None
+            return f_val
+        except (TypeError, ValueError):
+            return None
+
     # 2. Strikte Netcup-Hoheit (Prop-Desks) & Hybride Privatkonten
     fleet_accounts = {}
     used_snap_keys = set()
@@ -9073,6 +9084,10 @@ with tab_fleet:
             equity_val = _safe_float(s_a.get("equity"), start_cap)
             balance_val = _safe_float(s_a.get("balance"), equity_val)
             daily_pnl_val = _safe_float(s_a.get("daily_pnl"), 0.0)
+            unrealized_opt = _parse_optional_float(s_a.get("unrealized_pnl")) if "unrealized_pnl" in s_a else None
+            unrealized_pnl_val = unrealized_opt if unrealized_opt is not None else (equity_val - balance_val)
+            realized_opt = _parse_optional_float(s_a.get("realized_daily_pnl")) if "realized_daily_pnl" in s_a else None
+            realized_daily_pnl_val = realized_opt if realized_opt is not None else (daily_pnl_val - unrealized_pnl_val)
             daily_buf_val = _safe_float(s_a.get("daily_buffer"), daily_loss)
             max_dd_buf_val = _safe_float(s_a.get("max_dd_buffer"), trail_dd)
             hwm_val = _safe_float(s_a.get("high_watermark"), max(start_cap, equity_val))
@@ -9097,6 +9112,8 @@ with tab_fleet:
                 "equity": equity_val,
                 "balance": balance_val,
                 "daily_pnl": daily_pnl_val,
+                "realized_daily_pnl": realized_daily_pnl_val,
+                "unrealized_pnl": unrealized_pnl_val,
                 "daily_buffer": daily_buf_val,
                 "max_dd_buffer": max_dd_buf_val,
                 "high_watermark": hwm_val,
@@ -9126,6 +9143,8 @@ with tab_fleet:
             "equity": start_cap,
             "balance": start_cap,
             "daily_pnl": 0.0,
+            "realized_daily_pnl": 0.0,
+            "unrealized_pnl": 0.0,
             "daily_buffer": 0.0,
             "max_dd_buffer": 0.0,
             "high_watermark": start_cap,
@@ -9151,42 +9170,281 @@ with tab_fleet:
                 fa_priv["snap_data"] = s_a_p
                 fa_priv["snapshot_mode"] = snapshot_mode
                 fa_priv["equity"] = _safe_float(s_a_p.get("equity"), fa_priv["equity"])
-                fa_priv["balance"] = _safe_float(s_a_p.get("balance"), fa_priv["balance"])
+                fa_priv["balance"] = _safe_float(s_a_p.get("balance"), fa_priv["equity"])
+                fa_priv["daily_pnl"] = _safe_float(s_a_p.get("daily_pnl"), 0.0)
+                priv_unrealized_opt = _parse_optional_float(s_a_p.get("unrealized_pnl")) if "unrealized_pnl" in s_a_p else None
+                fa_priv["unrealized_pnl"] = priv_unrealized_opt if priv_unrealized_opt is not None else (fa_priv["equity"] - fa_priv["balance"])
+                priv_realized_opt = _parse_optional_float(s_a_p.get("realized_daily_pnl")) if "realized_daily_pnl" in s_a_p else None
+                fa_priv["realized_daily_pnl"] = priv_realized_opt if priv_realized_opt is not None else (fa_priv["daily_pnl"] - fa_priv["unrealized_pnl"])
                 fa_priv["broker_connected"] = bool(s_a_p.get("live_connected", False))
                 if str(s_a_p.get("currency", "")).strip():
                     fa_priv["currency"] = str(s_a_p.get("currency", "")).strip()
 
         fleet_accounts[acc_id] = fa_priv
 
-    # 3. Offene Trades zuordnen (Prop-Desks aus Netcup-Journal + open_positions Fallback; Privat aus lokalem Journal)
+    fx_usd_eur = _safe_float(get_fx_rate("$", "EUR"), 1.0)
+    fx_usd_eur = fx_usd_eur if fx_usd_eur > 0 else 1.0
+
+    # 3. Offene Trades zuordnen (Prop-Desks primär aus Snapshot open_positions + Netcup-Journal Anreicherung; Privat aus lokalem Journal)
     open_trades_fleet = {acc_id: [] for acc_id in fleet_accounts}
     assigned_private_trades = {acc_id: [] for acc_id, fa in fleet_accounts.items() if fa["class"] == "private"}
+
+    def _norm_id_str(val):
+        if val is None:
+            return ""
+        try:
+            if pd.isna(val):
+                return ""
+        except (TypeError, ValueError):
+            pass
+        s = str(val).strip()
+        if not s or s.lower() == "nan":
+            return ""
+        if s.endswith(".0"):
+            try:
+                f_v = float(s)
+                if f_v.is_integer():
+                    return str(int(f_v))
+            except (TypeError, ValueError):
+                pass
+        return s
+
+    def _normalize_pos_dir(raw_d):
+        s = str(raw_d or "").strip().upper()
+        if s in ("LONG", "BUY", "0", "POSITION_TYPE_BUY"):
+            return "Long"
+        if s in ("SHORT", "SELL", "1", "POSITION_TYPE_SELL"):
+            return "Short"
+        return str(raw_d or "N/A").strip() or "N/A"
+
+    def _first_valid_float(d, keys, default=0.0, require_positive=False):
+        for k in keys:
+            if k in d:
+                v = _parse_optional_float(d.get(k))
+                if v is not None and (not require_positive or v > 0.0):
+                    return v
+        return default
+
+    def _norm_fleet_symbol(raw_sym):
+        s = str(raw_sym or "").strip().upper()
+        if not s or s == "NAN":
+            return ""
+        micro = normalize_futures_micro_symbol(s)
+        if micro:
+            return micro
+        base = s.split()[0]
+        base = base.replace("=F", "").replace("=X", "").replace("/", "").replace("_", "")
+        if "." in base:
+            prefix = base.split(".")[0]
+            if len(prefix) == 6 and prefix.isalpha():
+                base = prefix
+        micro2 = normalize_futures_micro_symbol(base)
+        if micro2:
+            return micro2
+        if len(base) >= 5 and base[-1].isdigit():
+            for root_cand in ("MNQ", "MCL", "MGC", "M6E", "MES", "MYM", "M2K", "NQ", "CL", "GC", "6E", "ES", "YM", "RTY"):
+                if base.startswith(root_cand) and len(base) > len(root_cand) and base[len(root_cand)] in "FGHJKMNQUVXZ":
+                    rest_digits = base[len(root_cand) + 1:]
+                    if rest_digits.isdigit():
+                        m_cand = normalize_futures_micro_symbol(root_cand)
+                        return m_cand if m_cand else root_cand
+        fx_ccys = {"EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"}
+        if len(base) > 6 and base[:6].isalpha():
+            if base[:3] in fx_ccys and base[3:6] in fx_ccys:
+                return base[:6]
+        return base
+
+    def _calc_deterministic_risk_eur(raw_sym, pos_dir, entry_p, sl_p, qty, fx_rate_usd_eur):
+        if sl_p <= 0.0 or entry_p <= 0.0 or qty <= 0.0:
+            return 0.0
+        if pos_dir == "Long":
+            stop_dist = entry_p - sl_p
+        elif pos_dir == "Short":
+            stop_dist = sl_p - entry_p
+        else:
+            return 0.0
+        if stop_dist <= 0.0:
+            return 0.0
+        sym_u = str(raw_sym or "").strip().upper()
+        norm_sym = _norm_fleet_symbol(sym_u)
+        micro_sym = normalize_futures_micro_symbol(sym_u) or normalize_futures_micro_symbol(norm_sym)
+        eff_sym = micro_sym if micro_sym else norm_sym
+        fx_ccys = {"EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"}
+        is_forex_sym = (
+            (not micro_sym)
+            and (
+                sym_u.endswith("=X")
+                or "DX-Y" in sym_u
+                or (len(eff_sym) == 6 and eff_sym[:3] in fx_ccys and eff_sym[3:6] in fx_ccys)
+            )
+        )
+        if is_forex_sym:
+            eff_dist = _safe_float(get_effective_forex_risk_pts(eff_sym, stop_dist, sl_p, fx_rate_usd_eur), stop_dist)
+            pv = _safe_float(get_point_value(eff_sym), 0.0)
+            if pv <= 1.0:
+                pv = _safe_float(get_point_value(f"{eff_sym}=X"), 100000.0)
+        else:
+            eff_dist = stop_dist
+            pv = _safe_float(get_point_value(eff_sym), 0.0)
+            if pv <= 0.0:
+                pv = _safe_float(get_point_value(sym_u), 1.0)
+        return max(0.0, round(eff_dist * qty * pv * fx_rate_usd_eur, 2))
 
     netcup_journal_path = get_user_file("netcup_trade_journal.csv")
     df_netcup_j = pd.DataFrame()
     if os.path.exists(netcup_journal_path):
         try:
-            df_netcup_j = pd.read_csv(netcup_journal_path)
+            df_netcup_j = pd.read_csv(netcup_journal_path, encoding="utf-8-sig")
         except Exception:
             df_netcup_j = pd.DataFrame()
 
+    nc_rows_by_id = {}
+    nc_open_rows = []
+    df_nc_open = pd.DataFrame()
+    if not df_netcup_j.empty:
+        has_id_col = "id" in df_netcup_j.columns
+        has_status_col = "status" in df_netcup_j.columns
+        if has_id_col:
+            for r_idx, r in df_netcup_j.iterrows():
+                rid = _norm_id_str(r.get("id"))
+                if rid:
+                    nc_rows_by_id[rid] = (r_idx, r.to_dict())
+        if has_status_col:
+            df_nc_open = df_netcup_j[df_netcup_j["status"].astype(str).str.upper() == "OPEN"]
+            for r_idx, r in df_nc_open.iterrows():
+                r_dict = r.to_dict()
+                rid = _norm_id_str(r_dict.get("id")) if has_id_col else ""
+                if rid:
+                    nc_rows_by_id[rid] = (r_idx, r_dict)
+                nc_open_rows.append((
+                    r_idx,
+                    r_dict,
+                    _norm_fleet_symbol(r_dict.get("symbol", "")),
+                    str(r_dict.get("account_name", "")).strip().lower(),
+                    _norm_id_str(r_dict.get("account_id", "")).lower(),
+                    _normalize_pos_dir(r_dict.get("direction", "")),
+                ))
+
     prop_ids = [aid for aid, fa in fleet_accounts.items() if fa["class"] in ["ftmo", "apex", "eod_futures"]]
-    if not df_netcup_j.empty and "status" in df_netcup_j.columns and prop_ids:
-        df_nc_open = df_netcup_j[df_netcup_j["status"].astype(str).str.upper() == "OPEN"]
+    snap_pos_prop_ids = []
+    fallback_prop_ids = []
+    for acc_id in prop_ids:
+        fa = fleet_accounts[acc_id]
+        snap_d = fa.get("snap_data")
+        if fa.get("snapshot_mode") in ["LIVE", "STALE"] and isinstance(snap_d, dict) and isinstance(snap_d.get("open_positions"), list):
+            snap_pos_prop_ids.append(acc_id)
+        else:
+            fallback_prop_ids.append(acc_id)
+
+    used_nc_indices = set()
+    for acc_id in snap_pos_prop_ids:
+        fa = fleet_accounts[acc_id]
+        snap_open_pos = fa.get("snap_data", {}).get("open_positions", [])
+        acc_name_l = fa["name"].strip().lower()
+        broker_id_l = fa["broker_account_id"].strip().lower()
+        for pos in snap_open_pos:
+            if not isinstance(pos, dict):
+                continue
+            pos_sym = str(pos.get("symbol") or pos.get("instrument") or "N/A").strip()
+            pos_sym_norm = _norm_fleet_symbol(pos_sym)
+            pos_dir = _normalize_pos_dir(pos.get("direction") or pos.get("side") or pos.get("type"))
+            pos_qty = abs(_first_valid_float(pos, ("position_size", "qty", "volume", "quantity", "size"), 0.0, require_positive=False))
+            pos_entry = _first_valid_float(pos, ("entry_price", "price_open", "avg_price", "open_price"), 0.0, require_positive=True)
+            pos_sl = _first_valid_float(pos, ("current_sl", "sl", "sl_price", "stop_loss"), 0.0, require_positive=True)
+
+            pos_ids = []
+            for id_k in ("id", "ticket", "position_id", "trade_id", "order_id", "broker_ticket", "position_ticket"):
+                pid = _norm_id_str(pos.get(id_k))
+                if pid and pid not in pos_ids:
+                    pos_ids.append(pid)
+
+            j_match = None
+            j_match_idx = None
+            for cand_pid in pos_ids:
+                if cand_pid in nc_rows_by_id:
+                    j_match_idx, j_match = nc_rows_by_id[cand_pid]
+                    break
+
+            if j_match is None and nc_open_rows and pos_sym_norm:
+                fallback_cand = None
+                for r_idx, r_dict, r_sym_norm, r_acc_l, r_acc_id_l, r_dir in nc_open_rows:
+                    if r_idx in used_nc_indices or r_sym_norm != pos_sym_norm:
+                        continue
+                    acc_matches = (
+                        (acc_name_l and r_acc_l == acc_name_l)
+                        or (broker_id_l and (r_acc_l == broker_id_l or r_acc_id_l == broker_id_l))
+                    )
+                    if not acc_matches:
+                        continue
+                    if pos_dir in ("Long", "Short") and r_dir == pos_dir:
+                        j_match_idx, j_match = r_idx, r_dict
+                        break
+                    if fallback_cand is None:
+                        fallback_cand = (r_idx, r_dict)
+                if j_match is None and fallback_cand is not None:
+                    j_match_idx, j_match = fallback_cand
+
+            if j_match_idx is not None:
+                used_nc_indices.add(j_match_idx)
+
+            if j_match is not None:
+                if pos_dir not in ("Long", "Short"):
+                    pos_dir = _normalize_pos_dir(j_match.get("direction"))
+                if pos_entry <= 0.0:
+                    j_ep = _parse_optional_float(j_match.get("entry_price"))
+                    if j_ep is not None and j_ep > 0.0:
+                        pos_entry = j_ep
+                if pos_qty <= 0.0:
+                    j_qty = _parse_optional_float(j_match.get("position_size"))
+                    if j_qty is not None and j_qty > 0.0:
+                        pos_qty = abs(j_qty)
+                if pos_sl <= 0.0:
+                    j_sl = _first_valid_float(j_match, ("current_sl", "sl_price"), 0.0, require_positive=True)
+                    if j_sl > 0.0:
+                        pos_sl = j_sl
+
+                j_cur_risk = _parse_optional_float(j_match.get("current_risk_eur"))
+                j_plan_risk = _parse_optional_float(j_match.get("planned_risk_eur"))
+                if j_cur_risk is not None:
+                    cur_risk_eur = max(0.0, j_cur_risk)
+                    plan_risk_eur = max(0.0, j_plan_risk) if j_plan_risk is not None else cur_risk_eur
+                elif j_plan_risk is not None and j_plan_risk > 0.0:
+                    cur_risk_eur = j_plan_risk
+                    plan_risk_eur = j_plan_risk
+                else:
+                    cur_risk_eur = _calc_deterministic_risk_eur(pos_sym, pos_dir, pos_entry, pos_sl, pos_qty, fx_usd_eur)
+                    plan_risk_eur = max(0.0, j_plan_risk) if j_plan_risk is not None else cur_risk_eur
+            else:
+                cur_risk_eur = _calc_deterministic_risk_eur(pos_sym, pos_dir, pos_entry, pos_sl, pos_qty, fx_usd_eur)
+                plan_risk_eur = cur_risk_eur
+
+            open_trades_fleet[acc_id].append({
+                "id": pos_ids[0] if pos_ids else (_norm_id_str(j_match.get("id")) if j_match is not None else ""),
+                "status": "OPEN",
+                "symbol": pos_sym,
+                "direction": pos_dir,
+                "position_size": pos_qty,
+                "entry_price": pos_entry,
+                "current_sl": pos_sl,
+                "current_risk_eur": cur_risk_eur,
+                "planned_risk_eur": plan_risk_eur
+            })
+
+    if not df_nc_open.empty and fallback_prop_ids:
         for _, r in df_nc_open.iterrows():
             j_acc = str(r.get("account_name", "")).strip()
             sym = str(r.get("symbol", "")).strip()
             sym_u = sym.upper()
             matched_acc_id = None
 
-            for acc_id in prop_ids:
+            for acc_id in fallback_prop_ids:
                 fa = fleet_accounts[acc_id]
                 if j_acc.lower() == fa["name"].lower() or (fa["broker_account_id"] and j_acc.lower() == fa["broker_account_id"].lower()):
                     matched_acc_id = acc_id
                     break
 
             if not matched_acc_id and j_acc.upper() in ["AUTO_ROUTED", "DEMO_SPOOLER", "AUTO"]:
-                for acc_id in prop_ids:
+                for acc_id in fallback_prop_ids:
                     fa = fleet_accounts[acc_id]
                     tks_u = [str(t).upper().strip() for t in fa["tickers"]]
                     if sym_u in tks_u:
@@ -9194,7 +9452,7 @@ with tab_fleet:
                         break
                 if not matched_acc_id:
                     is_j_forex = sym_u.endswith("=X") or (len(sym_u) == 6 and sym_u.isalpha())
-                    for acc_id in prop_ids:
+                    for acc_id in fallback_prop_ids:
                         fa = fleet_accounts[acc_id]
                         if is_j_forex and fa["class"] == "ftmo":
                             matched_acc_id = acc_id
@@ -9204,25 +9462,17 @@ with tab_fleet:
                             break
 
             if matched_acc_id:
-                open_trades_fleet[matched_acc_id].append(r.to_dict())
-
-    for acc_id in prop_ids:
-        if not open_trades_fleet[acc_id]:
-            snap_open_pos = fleet_accounts[acc_id].get("snap_data", {}).get("open_positions", [])
-            if isinstance(snap_open_pos, list) and len(snap_open_pos) > 0:
-                for pos in snap_open_pos:
-                    if not isinstance(pos, dict):
-                        continue
-                    open_trades_fleet[acc_id].append({
-                        "status": "OPEN",
-                        "symbol": pos.get("symbol") or pos.get("instrument") or "N/A",
-                        "direction": pos.get("direction") or pos.get("side") or pos.get("type") or "N/A",
-                        "position_size": pos.get("position_size", pos.get("qty", pos.get("volume", pos.get("quantity", 0)))),
-                        "entry_price": pos.get("entry_price", pos.get("price_open", pos.get("avg_price", 0.0))),
-                        "current_sl": pos.get("current_sl", pos.get("sl", pos.get("sl_price", 0.0))),
-                        "current_risk_eur": _safe_float(pos.get("current_risk_eur", pos.get("planned_risk_eur", pos.get("risk_eur", 0.0))), 0.0),
-                        "planned_risk_eur": _safe_float(pos.get("planned_risk_eur", pos.get("risk_eur", 0.0)), 0.0)
-                    })
+                row_dict = r.to_dict()
+                r_cur_risk = _parse_optional_float(row_dict.get("current_risk_eur"))
+                r_plan_risk = _parse_optional_float(row_dict.get("planned_risk_eur"))
+                if r_cur_risk is not None:
+                    row_dict["current_risk_eur"] = max(0.0, r_cur_risk)
+                elif r_plan_risk is not None:
+                    row_dict["current_risk_eur"] = max(0.0, r_plan_risk)
+                else:
+                    row_dict["current_risk_eur"] = 0.0
+                row_dict["planned_risk_eur"] = max(0.0, r_plan_risk) if r_plan_risk is not None else row_dict["current_risk_eur"]
+                open_trades_fleet[matched_acc_id].append(row_dict)
 
     df_j_local = load_trade_journal()
     if not df_j_local.empty and assigned_private_trades:
@@ -9237,12 +9487,13 @@ with tab_fleet:
                     break
 
     # 4. RESONO-Puffer-Parität, Freeze-Status & Flotten-Kennzahlen
-    fx_usd_eur = get_fx_rate("$", "EUR")
-    fx_usd_eur = fx_usd_eur if fx_usd_eur > 0 else 1.0
-
     total_fleet_buffer_eur = 0.0
     daily_pnl_ftmo_eur = 0.0
     daily_pnl_apex_usd = 0.0
+    realized_pnl_ftmo_eur = 0.0
+    unrealized_pnl_ftmo_eur = 0.0
+    realized_pnl_futures_usd = 0.0
+    unrealized_pnl_futures_usd = 0.0
     usd_cluster_open_count = 0
     total_active_risk_eur = 0.0
 
@@ -9289,6 +9540,8 @@ with tab_fleet:
 
             total_pnl_eur = realized_pnl_eur + floating_pnl_eur
             fa["equity"] = fa["start_cap"] + total_pnl_eur
+            fa["realized_daily_pnl"] = today_realized_pnl_eur
+            fa["unrealized_pnl"] = floating_pnl_eur
             fa["daily_pnl"] = today_realized_pnl_eur + floating_pnl_eur
 
         daily_ratio = max(0.0, fa["daily_buffer"] / fa["daily_loss"]) if fa["daily_loss"] > 0 else None
@@ -9331,11 +9584,20 @@ with tab_fleet:
 
             if fa["class"] in ["apex", "eod_futures"]:
                 daily_pnl_apex_usd += fa["daily_pnl"]
+                realized_pnl_futures_usd += fa["realized_daily_pnl"]
+                unrealized_pnl_futures_usd += fa["unrealized_pnl"]
             elif fa["class"] == "ftmo":
                 daily_pnl_ftmo_eur += fa["daily_pnl"]
+                realized_pnl_ftmo_eur += fa["realized_daily_pnl"]
+                unrealized_pnl_ftmo_eur += fa["unrealized_pnl"]
 
         for t_open in open_trades_fleet[acc_id]:
-            total_active_risk_eur += _safe_float(t_open.get("current_risk_eur", t_open.get("planned_risk_eur", 0.0)), 0.0)
+            t_cur_risk = _parse_optional_float(t_open.get("current_risk_eur"))
+            if t_cur_risk is not None:
+                total_active_risk_eur += max(0.0, t_cur_risk)
+            else:
+                t_plan_risk = _parse_optional_float(t_open.get("planned_risk_eur"))
+                total_active_risk_eur += max(0.0, t_plan_risk) if t_plan_risk is not None else 0.0
             if fa["class"] == "ftmo" and "USD" in str(t_open.get("symbol", "")).upper():
                 usd_cluster_open_count += 1
 
@@ -9403,6 +9665,10 @@ with tab_fleet:
     c3.metric("Aktives Restrisiko (€)", f"{total_active_risk_eur:,.2f} €", f"Auslastung: {util_pct:.1f} % (von {total_fleet_buffer_eur:,.2f} €)", delta_color="inverse" if util_pct > 80 else "off")
 
     c4.metric("Tages-PnL (Währungsgetrennt)", f"FTMO: {daily_pnl_ftmo_eur:+,.2f} €", f"Futures: {daily_pnl_apex_usd:+,.2f} $", delta_color="normal")
+    c4.caption(
+        f"Realisiert: FTMO {realized_pnl_ftmo_eur:+,.2f} € | Futures {realized_pnl_futures_usd:+,.2f} $  \n"
+        f"Offen / Buch: FTMO {unrealized_pnl_ftmo_eur:+,.2f} € | Futures {unrealized_pnl_futures_usd:+,.2f} $"
+    )
     
     st.markdown("---")
     st.subheader("⚖️ RESONO Puffer-Parität")
@@ -9601,6 +9867,12 @@ with tab_fleet:
             else:
                 mc3.metric("Tages-Puffer", f"{fa['daily_buffer']:,.2f} {fa['currency']}", f"Limit: {fa['daily_loss']:,.2f} {fa['currency']}", delta_color="off")
             mc4.metric("Max-DD-Puffer", f"{fa['max_dd_buffer']:,.2f} {fa['currency']}", f"Limit: {fa['trail_dd']:,.2f} {fa['currency']}", delta_color="off")
+            realized_acc_pnl = _safe_float(fa.get("realized_daily_pnl"), 0.0)
+            unrealized_acc_pnl = _safe_float(fa.get("unrealized_pnl"), 0.0)
+            st.caption(
+                f"📊 **Realisiert (Heute):** {realized_acc_pnl:+,.2f} {fa['currency']} | "
+                f"🔄 **Offen / Buch:** {unrealized_acc_pnl:+,.2f} {fa['currency']}"
+            )
             
             if fa["class"] in ["apex", "eod_futures"]:
                 hwm = fa["high_watermark"]
@@ -9738,6 +10010,12 @@ with tab_fleet:
                     st.markdown(f"**{fa['name']}**")
                     st.caption(f"Kapital: {fa['equity']:,.2f} {fa['currency']} | Whitelist: {len(fa['tickers'])}")
                     st.metric("Offene Trades", len(txs), f"Risk: {r_eur:.2f} €", delta_color="off")
+                    priv_realized_pnl = _safe_float(fa.get("realized_daily_pnl"), 0.0)
+                    priv_unrealized_pnl = _safe_float(fa.get("unrealized_pnl"), 0.0)
+                    st.caption(
+                        f"Realisiert (Heute): {priv_realized_pnl:+,.2f} {fa['currency']} | "
+                        f"Offen / Buch: {priv_unrealized_pnl:+,.2f} {fa['currency']}"
+                    )
 #endregion
 
 #region DANGER ZONE

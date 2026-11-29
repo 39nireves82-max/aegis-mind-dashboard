@@ -8,6 +8,7 @@ import json
 import csv
 import uuid
 import html
+import re
 from collections import deque
 import yfinance as yf
 from dotenv import load_dotenv
@@ -137,8 +138,9 @@ def get_effective_forex_risk_pts(symbol: str, raw_pts: float, current_price: flo
 
 # Konfiguration laden
 NODE_ORIGIN = os.getenv("NODE_ORIGIN", "NETCUP-EXEC").strip()
+EXECUTOR_USER = os.getenv("EXECUTOR_USER", "admin").strip() or "admin"
 EXECUTOR_MODE = os.getenv("EXECUTOR_MODE", "DRY_RUN")
-TELEMETRY_ENDPOINT_URL = os.getenv("TELEMETRY_ENDPOINT_URL", "https://invarix.de/api/telemetry/fleet").strip(" \r\n\"'")
+TELEMETRY_ENDPOINT_URL = os.getenv("TELEMETRY_ENDPOINT_URL", "").strip(" \r\n\"'")
 TELEMETRY_SECRET_TOKEN = os.getenv("TELEMETRY_SECRET_TOKEN", "").strip(" \r\n\"'")
 EXECUTOR_POLLING_INTERVAL = int(os.getenv("EXECUTOR_POLLING_INTERVAL", "10"))
 EXECUTOR_KILL_SWITCH = os.getenv("EXECUTOR_KILL_SWITCH", "KILL_SWITCH")
@@ -152,7 +154,7 @@ if not OPS_TELEGRAM_BOT_TOKEN:
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "dummy_chat_id")
 NT8_HOST = os.getenv("NT8_HOST", "127.0.0.1")
 NT8_PORT = int(os.getenv("NT8_PORT", "50005"))
-NT8_ACCOUNT = os.getenv("NT8_ACCOUNT", "DEMO9866266")
+NT8_ACCOUNT = os.getenv("NT8_ACCOUNT", "").strip()
 NT8_EXECUTION_TIMEOUT = float(os.getenv("NT8_EXECUTION_TIMEOUT", "5.0"))
 
 # MT5 Konfiguration
@@ -167,6 +169,46 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] EXECUTOR: %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S"
 )
+
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+
+def _mask_sensitive_text(text: str) -> str:
+    if not text:
+        return "" if text is None else str(text)
+    masked = str(text)
+    masked = _TELEGRAM_BOT_TOKEN_RE.sub("bot***REDACTED***", masked)
+    for secret_val in (
+        TELEGRAM_BOT_TOKEN,
+        OPS_TELEGRAM_BOT_TOKEN,
+        TELEMETRY_SECRET_TOKEN,
+        MT5_PASSWORD,
+    ):
+        if secret_val:
+            secret_str = str(secret_val)
+            if len(secret_str) > 4 and secret_str not in ("dummy_token", "dummy_chat_id"):
+                masked = masked.replace(secret_str, "***REDACTED***")
+    return masked
+
+
+class SecretMaskingFilter(logging.Filter):
+    """Globaler Log-Filter zur Maskierung von Telegram-Bot-Tokens und Klartext-Secrets."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            formatted_msg = record.getMessage()
+            record.msg = _mask_sensitive_text(formatted_msg)
+            record.args = ()
+        except Exception:
+            record.msg = _mask_sensitive_text(str(record.msg))
+            record.args = ()
+        return True
+
+
+_secret_masking_filter = SecretMaskingFilter()
+_root_logger = logging.getLogger()
+_root_logger.addFilter(_secret_masking_filter)
+for _handler in _root_logger.handlers:
+    _handler.addFilter(_secret_masking_filter)
 
 
 class TelegramReporter:
@@ -1599,7 +1641,71 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
                 return {"status": "FAILED", "reason": str(err)}
 
             if res.retcode == mt5.TRADE_RETCODE_DONE:
-                return {"status": "FILLED", "price": float(getattr(res, "price", 0.0) or close_price), "qty": float(target_pos.volume), "ticket": int(target_pos.ticket)}
+                from datetime import timedelta
+
+                target_ticket = int(target_pos.ticket)
+                res_deal_ticket = int(getattr(res, "deal", 0) or 0)
+                fallback_price = float(getattr(res, "price", 0.0) or close_price)
+
+                final_price = fallback_price
+                net_pnl = 0.0
+                has_net_pnl = False
+
+                for _ in range(6):
+                    await asyncio.sleep(0.15)
+                    now_utc = datetime.now(timezone.utc)
+                    date_from = now_utc - timedelta(hours=2)
+                    date_to = now_utc + timedelta(hours=6)
+                    try:
+                        deals = await asyncio.to_thread(mt5.history_deals_get, date_from, date_to)
+                    except Exception as hist_err:
+                        logging.warning(f"FTMOBrokerAdapter: history_deals_get Fehler nach Flatten ({target_ticket}): {hist_err}")
+                        deals = None
+
+                    if not deals:
+                        continue
+
+                    matched_deals = []
+                    for d in deals:
+                        if getattr(d, "entry", None) in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT):
+                            if target_ticket > 0:
+                                if int(getattr(d, "position_id", 0) or 0) == target_ticket:
+                                    matched_deals.append(d)
+                            elif res_deal_ticket > 0:
+                                if int(getattr(d, "ticket", 0) or 0) == res_deal_ticket:
+                                    matched_deals.append(d)
+
+                    if matched_deals:
+                        net_pnl = sum(
+                            float(getattr(d, "profit", 0.0) or 0.0)
+                            + float(getattr(d, "swap", 0.0) or 0.0)
+                            + float(getattr(d, "commission", 0.0) or 0.0)
+                            for d in matched_deals
+                        )
+                        latest_deal = max(
+                            matched_deals,
+                            key=lambda x: (
+                                getattr(x, "time_msc", 0),
+                                getattr(x, "time", 0),
+                                getattr(x, "ticket", 0),
+                            ),
+                        )
+                        deal_price = float(getattr(latest_deal, "price", 0.0) or 0.0)
+                        if deal_price > 0.0:
+                            final_price = deal_price
+                        has_net_pnl = True
+                        break
+
+                res_payload = {
+                    "status": "FILLED",
+                    "price": final_price,
+                    "qty": float(target_pos.volume),
+                    "ticket": target_ticket,
+                    "has_net_pnl": has_net_pnl,
+                }
+                if has_net_pnl:
+                    res_payload["net_pnl"] = round(net_pnl, 2)
+                return res_payload
             elif res.retcode in (10004, 10015, 10021):
                 logging.warning(f"FTMOBrokerAdapter: Requote/Preis-Fehler beim Flatten ({res.retcode}). Retry {attempt+1}/5...")
                 await asyncio.sleep(0.25)
@@ -1622,7 +1728,7 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
             
         from datetime import timedelta
         date_from = datetime.now(timezone.utc) - timedelta(hours=48)
-        date_to = datetime.now(timezone.utc) + timedelta(hours=1)
+        date_to = datetime.now(timezone.utc) + timedelta(hours=6)
         deals = await asyncio.to_thread(mt5.history_deals_get, date_from, date_to)
         
         if deals is None or len(deals) == 0:
@@ -1662,79 +1768,25 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
     async def get_account_info_unlocked(self, account_id: str = "") -> dict | None:
         if not await self._ensure_connected():
             return None
-        positions = await asyncio.to_thread(mt5.positions_get)
-        if positions is None:
-            return None
-        return [pos._asdict() for pos in positions]
-
-    async def get_closed_deal_info(self, symbol: str, ticket: int = 0) -> dict | None:
-        if not await self._ensure_connected():
-            return None
-            
-        from datetime import timedelta
-        date_from = datetime.now(timezone.utc) - timedelta(hours=48)
-        date_to = datetime.now(timezone.utc) + timedelta(hours=1)
-        deals = await asyncio.to_thread(mt5.history_deals_get, date_from, date_to)
-        
-        if deals is None or len(deals) == 0:
-            return None
-            
-        clean_sym = symbol.replace("=X", "")
-        
-        valid_deals = []
-        for d in deals:
-            if d.entry in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT):
-                if ticket > 0:
-                    if d.position_id == ticket:
-                        valid_deals.append(d)
-                else:
-                    if clean_sym in d.symbol:
-                        valid_deals.append(d)
-                    
-        if not valid_deals:
-            return None
-            
-        latest_deal = max(valid_deals, key=lambda x: (getattr(x, "time_msc", 0), x.time, getattr(x, "ticket", 0)))
-        return {
-            "price": float(latest_deal.price),
-            "profit": float(latest_deal.profit),
-            "time": latest_deal.time,
-            "comment": str(latest_deal.comment)
-        }
-
-    async def get_working_orders(self, account_id: str) -> list:
-        if not await self._ensure_connected():
-            return []
-        positions = await asyncio.to_thread(mt5.positions_get)
-        if positions is None:
-            return []
-        return [pos._asdict() for pos in positions]
-
-    async def get_working_orders(self, account_id: str) -> list:
-        if not await self._ensure_connected():
-            return []
-        orders = await asyncio.to_thread(mt5.orders_get)
-        if orders is None:
-            return []
-        return [ord_item._asdict() for ord_item in orders]
-
-    async def get_account_info(self, account_id: str = "") -> dict | None:
-        if not await self._ensure_connected():
-            return None
 
         acc_info = await asyncio.to_thread(mt5.account_info)
         if acc_info is None:
             return None
 
-        # Täglichen realisierten PnL aus Deals ermitteln
-        from datetime import datetime, time, timezone
-        import time as time_mod
-        
+        # Täglichen realisierten PnL aus Deals ermitteln (MT5 Serverzeit EET/EEST als Pseudo-UTC)
+        from datetime import time as dt_time, timedelta
         now_utc = datetime.now(timezone.utc)
-        today_midnight = datetime.combine(now_utc.date(), time(0, 0, 0), tzinfo=timezone.utc)
-        
+        try:
+            from zoneinfo import ZoneInfo
+            server_date = now_utc.astimezone(ZoneInfo("Europe/Athens")).date()
+        except Exception:
+            server_date = (now_utc + timedelta(hours=2)).date()
+
+        today_midnight = datetime.combine(server_date, dt_time(0, 0, 0), tzinfo=timezone.utc)
+        date_to = now_utc + timedelta(hours=6)
+
         realized_pnl = 0.0
-        deals = await asyncio.to_thread(mt5.history_deals_get, today_midnight, now_utc)
+        deals = await asyncio.to_thread(mt5.history_deals_get, today_midnight, date_to)
         if deals:
             for d in deals:
                 if d.entry in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_INOUT):
@@ -1993,6 +2045,11 @@ class ExecutorDaemon:
         for d in [self.dir_pending, self.dir_processing, self.dir_executed, self.dir_rejected, self.dir_awaiting_approval]:
             d.mkdir(parents=True, exist_ok=True)
 
+    def _get_user_dir(self, username: str | None = None) -> Path:
+        clean_user = str(username).strip() if username is not None else ""
+        resolved_user = clean_user or EXECUTOR_USER
+        return script_dir / "users" / resolved_user
+
     async def _get_telemetry_session(self) -> aiohttp.ClientSession:
         if self._telemetry_session is None or self._telemetry_session.closed:
             timeout = aiohttp.ClientTimeout(total=4.0, connect=2.0)
@@ -2058,7 +2115,7 @@ class ExecutorDaemon:
 
     async def _push_journal_telemetry_background(self):
         try:
-            journal_path = script_dir / "users" / "admin" / "trade_journal.csv"
+            journal_path = self._get_user_dir() / "trade_journal.csv"
             if not journal_path.exists():
                 return
 
@@ -2113,8 +2170,9 @@ class ExecutorDaemon:
                 asyncio.create_task(self._push_journal_telemetry_background())
 
     def _cleanup_fleet_snapshot(self):
-        snap_json = script_dir / "users" / "admin" / "fleet_snapshot.json"
-        snap_tmp = script_dir / "users" / "admin" / "fleet_snapshot.tmp"
+        user_dir = self._get_user_dir()
+        snap_json = user_dir / "fleet_snapshot.json"
+        snap_tmp = user_dir / "fleet_snapshot.tmp"
         for p in (snap_json, snap_tmp):
             try:
                 if p.exists():
@@ -2256,6 +2314,8 @@ class ExecutorDaemon:
                         "daily_buffer": apex_live.get("daily_buffer", 0.0),
                         "max_dd_buffer": apex_live.get("max_dd_buffer", 0.0),
                         "daily_pnl": apex_live.get("live_daily_pnl", 0.0),
+                        "realized_daily_pnl": float((apex_live.get("raw_info") or {}).get("realized_pnl", 0.0) or 0.0),
+                        "unrealized_pnl": float((apex_live.get("raw_info") or {}).get("unrealized_pnl", 0.0) or 0.0),
                         "open_positions_count": len(apex_positions) if apex_positions is not None else None
                     },
                     "ftmo": {
@@ -2274,18 +2334,28 @@ class ExecutorDaemon:
                         "daily_buffer": ftmo_live.get("daily_buffer", 0.0),
                         "max_dd_buffer": ftmo_live.get("max_dd_buffer", 0.0),
                         "daily_pnl": ftmo_live.get("live_daily_pnl", 0.0),
+                        "realized_daily_pnl": float((ftmo_live.get("raw_info") or {}).get("realized_pnl", 0.0) or 0.0),
+                        "unrealized_pnl": float((ftmo_live.get("raw_info") or {}).get("unrealized_pnl", 0.0) or 0.0),
                         "open_positions_count": len(ftmo_positions) if ftmo_positions is not None else None
                     }
                 }
             }
             
-            snap_json = script_dir / "users" / "admin" / "fleet_snapshot.json"
-            snap_tmp = script_dir / "users" / "admin" / "fleet_snapshot.tmp"
+            user_dir = self._get_user_dir()
+            snap_json = user_dir / "fleet_snapshot.json"
+            snap_tmp = user_dir / "fleet_snapshot.tmp"
             
             snap_tmp.parent.mkdir(parents=True, exist_ok=True)
             with open(snap_tmp, "w", encoding="utf-8") as f:
                 json.dump(snap, f, indent=4)
-            snap_tmp.replace(snap_json)
+            for replace_attempt in range(5):
+                try:
+                    snap_tmp.replace(snap_json)
+                    break
+                except (PermissionError, OSError):
+                    if replace_attempt == 4:
+                        raise
+                    await asyncio.sleep(0.03)
             if self._telemetry_enabled and TELEMETRY_ENDPOINT_URL and TELEMETRY_SECRET_TOKEN and not self.kill_event.is_set():
                 if not self._telemetry_flight_active:
                     self._telemetry_flight_active = True
@@ -2296,7 +2366,7 @@ class ExecutorDaemon:
                     asyncio.create_task(self._push_telemetry_background(telemetry_payload))
         except Exception as e:
             logging.error(f"Fehler beim Schreiben des Fleet-Snapshots: {e}")
-            snap_tmp = script_dir / "users" / "admin" / "fleet_snapshot.tmp"
+            snap_tmp = self._get_user_dir() / "fleet_snapshot.tmp"
             if snap_tmp.exists():
                 try:
                     snap_tmp.unlink()
@@ -2304,7 +2374,7 @@ class ExecutorDaemon:
                     pass
 
     def _load_lab_accounts_config(self) -> tuple[dict, dict]:
-        cfg_path = script_dir / "users" / "admin" / "ticker_config.json"
+        cfg_path = self._get_user_dir() / "ticker_config.json"
         apex_cfg = {}
         ftmo_cfg = {}
         
@@ -2349,7 +2419,7 @@ class ExecutorDaemon:
             if isinstance(ftmo_cfg, dict) and ftmo_cfg:
                 candidates.append(ftmo_cfg)
 
-            cfg_path = script_dir / "users" / "admin" / "ticker_config.json"
+            cfg_path = self._get_user_dir() / "ticker_config.json"
             if cfg_path.exists():
                 try:
                     with open(cfg_path, 'r', encoding='utf-8-sig') as f:
@@ -2468,7 +2538,7 @@ class ExecutorDaemon:
 
     def _update_apex_high_watermark(self, account_id: str, account_size: float, live_equity: float) -> float:
         """Persistiert den High Watermark atomar. Schützt den Floor gegen synthethische Abstürze."""
-        state_path = script_dir / "users" / "admin" / "nt8_account_state.json"
+        state_path = self._get_user_dir() / "nt8_account_state.json"
         state_data = {}
         
         if state_path.exists():
@@ -2492,6 +2562,7 @@ class ExecutorDaemon:
             state_data[account_id]["high_watermark"] = new_hw
             state_data[account_id]["last_update"] = datetime.now(timezone.utc).isoformat()
             try:
+                state_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path = state_path.with_suffix(".tmp")
                 with open(tmp_path, 'w', encoding='utf-8') as f:
                     json.dump(state_data, f, indent=4)
@@ -2627,7 +2698,7 @@ class ExecutorDaemon:
 
     async def sync_broker_exits(self, ftmo_positions=None, apex_positions=None) -> int:
         """Führt exakt einen synchronen Durchlauf aus und gibt die Anzahl modifizierter Trades zurück."""
-        journal_path = script_dir / "users" / "admin" / "trade_journal.csv"
+        journal_path = self._get_user_dir() / "trade_journal.csv"
         if not journal_path.exists():
             return 0
             
@@ -2866,7 +2937,7 @@ class ExecutorDaemon:
         eod_journal_open_count = 0
         open_positions_count = 0
         open_symbols = []
-        journal_path = script_dir / "users" / "admin" / "trade_journal.csv"
+        journal_path = self._get_user_dir() / "trade_journal.csv"
         
         if journal_path.exists():
             try:
@@ -3196,13 +3267,13 @@ class ExecutorDaemon:
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
                             continue
 
-                        username = signal_payload.get("username", "admin")
+                        username = str(signal_payload.get("username") or "").strip() or EXECUTOR_USER
                         req_trade_id = str(signal_payload.get("trade_id", "")).strip()
                         target_symbol = (signal_payload.get("instrument") or signal_payload.get("symbol") or "").strip().upper()
                         clean_target_sym = target_symbol.split()[0].replace("=X", "")
                         target_account = signal_payload.get("account") or signal_payload.get("account_id") or ""
 
-                        journal_path = script_dir / "users" / username / "trade_journal.csv"
+                        journal_path = self._get_user_dir(username) / "trade_journal.csv"
                         if not journal_path.exists():
                             signal_payload["rejection_reason"] = "JOURNAL_NOT_FOUND"
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
@@ -3294,14 +3365,14 @@ class ExecutorDaemon:
                         raw_runner_qty = _parse_float_safe(signal_payload.get("runner_qty"), fallback=0.0)
                         raw_exit_price = _parse_float_safe(signal_payload.get("exit_price"), fallback=0.0)
                         raw_new_sl = _parse_float_safe(signal_payload.get("new_sl"), fallback=0.0)
-                        username = signal_payload.get("username", "admin")
+                        username = str(signal_payload.get("username") or "").strip() or EXECUTOR_USER
 
                         if not req_trade_id or raw_close_qty <= 0.0 or raw_runner_qty <= 0.0 or raw_new_sl <= 0.0:
                             signal_payload["rejection_reason"] = "INVALID_PAYLOAD_DATA"
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
                             continue
 
-                        journal_path = script_dir / "users" / username / "trade_journal.csv"
+                        journal_path = self._get_user_dir(username) / "trade_journal.csv"
                         if not journal_path.exists():
                             signal_payload["rejection_reason"] = "JOURNAL_NOT_FOUND"
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
@@ -3494,7 +3565,7 @@ class ExecutorDaemon:
                                     writer.writeheader()
                                     writer.writerows(rows)
                                 tmp_path.replace(journal_path)
-                                if str(username).strip() == "admin":
+                                if str(username).strip() == EXECUTOR_USER:
                                     self._trigger_journal_telemetry_push()
                                 break
                             except OSError:
@@ -3520,14 +3591,14 @@ class ExecutorDaemon:
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
                             continue
 
-                        username = signal_payload.get("username", "admin")
+                        username = str(signal_payload.get("username") or "").strip() or EXECUTOR_USER
                         req_trade_id = str(signal_payload.get("trade_id", "")).strip()
                         target_symbol = (signal_payload.get("instrument") or signal_payload.get("symbol") or "").strip().upper()
                         clean_target_sym = target_symbol.split()[0].replace("=X", "")
                         target_account = signal_payload.get("account") or signal_payload.get("account_id") or ""
                         target_account_type = signal_payload.get("account_type", "apex")
 
-                        journal_path = script_dir / "users" / username / "trade_journal.csv"
+                        journal_path = self._get_user_dir(username) / "trade_journal.csv"
                         if not journal_path.exists():
                             signal_payload["rejection_reason"] = "JOURNAL_NOT_FOUND"
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
@@ -3676,7 +3747,7 @@ class ExecutorDaemon:
                                 writer.writeheader()
                                 writer.writerows(rows)
                             tmp_path.replace(journal_path)
-                            if str(username).strip() == "admin":
+                            if str(username).strip() == EXECUTOR_USER:
                                 self._trigger_journal_telemetry_push()
 
                             await self.reporter.report_step_2b_trailing(
@@ -3698,7 +3769,7 @@ class ExecutorDaemon:
                             continue
 
                     elif action == "FLATTEN_POSITION":
-                        username = signal_payload.get("username", "admin")
+                        username = str(signal_payload.get("username") or "").strip() or EXECUTOR_USER
                         target_symbol = (signal_payload.get("instrument") or signal_payload.get("symbol") or "").strip().upper()
                         clean_target_sym = target_symbol.split()[0].replace("=X", "")
                         target_account = signal_payload.get("account") or signal_payload.get("account_id") or ""
@@ -3721,10 +3792,18 @@ class ExecutorDaemon:
                         flat_res = await adapter.flatten_position(target_account, target_symbol, order_id=req_trade_id)
                         
                         if flat_res.get("status") in ("FILLED", "ALREADY_FLAT"):
-                            journal_path = script_dir / "users" / username / "trade_journal.csv"
+                            if flat_res.get("has_net_pnl") and flat_res.get("net_pnl") is not None:
+                                init_net_pnl = round(float(flat_res["net_pnl"]), 2)
+                                if init_net_pnl == 0.0:
+                                    init_net_pnl = 0.0
+                                realized_pnl = f"{init_net_pnl:.2f} €"
+                            else:
+                                realized_pnl = "0.00 €"
+                            exec_price = float(flat_res.get("price", 0.0) or 0.0)
+                            journal_path = self._get_user_dir(username) / "trade_journal.csv"
                             with JournalLock(journal_path):
                                 if journal_path.exists():
-                                    with open(journal_path, 'r', encoding='utf-8') as f:
+                                    with open(journal_path, 'r', encoding='utf-8-sig') as f:
                                         reader = csv.reader(f)
                                         raw_rows = list(reader)
                                     
@@ -3743,8 +3822,6 @@ class ExecutorDaemon:
                                                         matched_row = r
                                                         break
                                         
-                                        realized_pnl = "0.00 €"
-                                        exec_price = float(flat_res.get("price", 0.0))
                                         if matched_row:
                                             if exec_price <= 0.0:
                                                 exec_price = float(signal_payload.get("current_price") or matched_row.get("entry_price", 0.0))
@@ -3755,20 +3832,45 @@ class ExecutorDaemon:
                                             matched_row["exit_price"] = str(exec_price)
                                             matched_row["current_risk_eur"] = "0.00"
                                             
-                                            entry_price = _parse_float_safe(matched_row.get("entry_price"), fallback=0.0)
-                                            pos_size = _parse_float_safe(matched_row.get("position_size"), fallback=1.0)
-                                            pt_val = _parse_float_safe(matched_row.get("point_value"), fallback=1.0)
-                                            fx = _parse_float_safe(matched_row.get("fx_rate"), fallback=1.0)
-                                            is_long = str(matched_row.get("direction", "")).strip().upper() == "LONG"
-                                            
-                                            eff_diff = abs(entry_price - exec_price)
-                                            if "=X" in target_symbol:
-                                                eff_diff = get_effective_forex_risk_pts(clean_target_sym, eff_diff, exec_price, fx)
-                                                
-                                            pnl_raw = eff_diff * pos_size * pt_val * fx
-                                            is_profit = (is_long and exec_price > entry_price) or (not is_long and exec_price < entry_price)
-                                            matched_row["pnl_eur"] = str(round(pnl_raw, 2)) if is_profit else str(round(-pnl_raw, 2))
-                                            realized_pnl = f"{matched_row['pnl_eur']} €"
+                                            if flat_res.get("has_net_pnl") and flat_res.get("net_pnl") is not None:
+                                                net_pnl_val = round(float(flat_res["net_pnl"]), 2)
+                                                if net_pnl_val == 0.0:
+                                                    net_pnl_val = 0.0
+                                                matched_row["pnl_eur"] = str(net_pnl_val)
+                                                realized_pnl = f"{net_pnl_val:.2f} €"
+                                            else:
+                                                entry_price = _parse_float_safe(matched_row.get("entry_price"), fallback=0.0)
+                                                pos_size = _parse_float_safe(matched_row.get("position_size"), fallback=1.0)
+                                                pt_val = _parse_float_safe(matched_row.get("point_value"), fallback=1.0)
+                                                fx = _parse_float_safe(matched_row.get("fx_rate"), fallback=1.0)
+                                                is_long = str(matched_row.get("direction", "")).strip().upper() == "LONG"
+
+                                                if "=X" in target_symbol and clean_target_sym.endswith("USD") and fx == 1.0 and MT5_AVAILABLE:
+                                                    try:
+                                                        async with self.ftmo._mt5_lock:
+                                                            eurusd_sym = await self.ftmo._resolve_broker_symbol("EURUSD")
+                                                            eurusd_tick = await asyncio.to_thread(mt5.symbol_info_tick, eurusd_sym)
+                                                            if eurusd_tick is None:
+                                                                eurusd_tick = await asyncio.to_thread(mt5.symbol_info_tick, "EURUSD")
+                                                            if eurusd_tick is None:
+                                                                eurusd_tick = await asyncio.to_thread(mt5.symbol_info_tick, "EURUSD=X")
+                                                        if eurusd_tick is not None:
+                                                            eurusd_px = float(getattr(eurusd_tick, "bid", 0.0) or 0.0)
+                                                            if eurusd_px <= 0.0:
+                                                                eurusd_px = float(getattr(eurusd_tick, "last", 0.0) or 0.0)
+                                                            if eurusd_px > 0.0:
+                                                                fx = 1.0 / eurusd_px
+                                                    except Exception as fx_err:
+                                                        logging.warning(f"FLATTEN_POSITION Fallback: Konnte EURUSD-Kurs nicht auslesen: {fx_err}")
+
+                                                eff_diff = abs(entry_price - exec_price)
+                                                if "=X" in target_symbol:
+                                                    eff_diff = get_effective_forex_risk_pts(clean_target_sym, eff_diff, exec_price, fx)
+
+                                                pnl_raw = eff_diff * pos_size * pt_val * fx
+                                                is_profit = (is_long and exec_price > entry_price) or (not is_long and exec_price < entry_price)
+                                                matched_row["pnl_eur"] = str(round(pnl_raw, 2)) if is_profit else str(round(-pnl_raw, 2))
+                                                realized_pnl = f"{matched_row['pnl_eur']} €"
                                             
                                             tmp_path = journal_path.with_suffix(".tmp")
                                             with open(tmp_path, 'w', newline='', encoding='utf-8') as f:
@@ -3776,7 +3878,7 @@ class ExecutorDaemon:
                                                 writer.writeheader()
                                                 writer.writerows(rows)
                                             tmp_path.replace(journal_path)
-                                            if str(username).strip() == "admin":
+                                            if str(username).strip() == EXECUTOR_USER:
                                                 self._trigger_journal_telemetry_push()
 
                             await self.reporter.report_step_flatten(target_account, target_symbol, exec_price, exit_reason, realized_pnl)
@@ -4011,8 +4113,8 @@ class ExecutorDaemon:
 
     def _write_to_journal(self, payload: dict):
         """Hängt einen erfolgreichen Trade atomar an das Journal an."""
-        username = payload.get("username", "admin")  # Fallback auf admin
-        journal_path = script_dir / "users" / username / "trade_journal.csv"
+        username = str(payload.get("username") or "").strip() or EXECUTOR_USER
+        journal_path = self._get_user_dir(username) / "trade_journal.csv"
 
         with JournalLock(journal_path):
             # Sicherstellen, dass die Nutzerstruktur existiert
@@ -4141,7 +4243,7 @@ class ExecutorDaemon:
                     writer.writeheader()
                     writer.writerows(valid_rows)
                 tmp_journal.replace(journal_path)
-                if str(username).strip() == "admin":
+                if str(username).strip() == EXECUTOR_USER:
                     self._trigger_journal_telemetry_push()
                 logging.info(f"Trade {trade_id} atomar ins Journal von '{username}' (DAEMON_AUTO) geschrieben.")
             except Exception as e:
@@ -4298,7 +4400,7 @@ class ExecutorDaemon:
             orig_upper = sym_str.upper()
 
             # 1) Frischen Kurs aus fleet_snapshot.json prüfen (max. 30 Sekunden alt)
-            snap_path = script_dir / "users" / "admin" / "fleet_snapshot.json"
+            snap_path = self._get_user_dir() / "fleet_snapshot.json"
             if snap_path.exists():
                 try:
                     with open(snap_path, 'r', encoding='utf-8') as f:
@@ -4676,7 +4778,7 @@ class ExecutorDaemon:
             "expires_at": expires_at,
             "status": "AWAITING_APPROVAL",
             "timestamp": now_utc.isoformat(),
-            "username": "admin"
+            "username": EXECUTOR_USER
         }
 
         res = await self._send_semi_auto_approval_prompt(sim_payload, approval_id, expires_at)
@@ -4870,7 +4972,7 @@ class ExecutorDaemon:
         else:
             ftmo_info = "🌍 <b>FTMO (Forex)</b>\nStatus: Keine MT5 Live-Verbindung.\n"
 
-        journal_path = script_dir / "users" / "admin" / "trade_journal.csv"
+        journal_path = self._get_user_dir() / "trade_journal.csv"
         trades_info = ""
         total_risk = 0.0
         
@@ -5007,7 +5109,7 @@ class ExecutorDaemon:
         nt8_res = res[0] if not isinstance(res[0], Exception) else f"Fehler: {res[0]}"
         mt5_res = res[1] if not isinstance(res[1], Exception) else f"Fehler: {res[1]}"
         
-        journal_path = script_dir / "users" / "admin" / "trade_journal.csv"
+        journal_path = self._get_user_dir() / "trade_journal.csv"
         closed_count = 0
         if journal_path.exists():
             with JournalLock(journal_path):
@@ -5160,8 +5262,9 @@ async def run_test_battery():
     assert daemon.nt8._resolve_micro_symbol("6E") == "M6E", "Symbol mapping failed for 6E"
     logging.info("Test 0b: NinjaTraderAdapter Symbol-Mapping Assertions erfolgreich.")
 
+    test_nt8_account = NT8_ACCOUNT or "DEMO_TEST_ACC"
     logging.info("--- STARTING TEST 1: Apex MNQ Long (Einzelkonto) ---")
-    await daemon.process_signal("apex", "DEMO9866266", "MNQ", "LONG", 1, 31230.0, 31200.0, 31290.0, current_price=31230.0, score=60, setup_type="SETUP_B", is_fleet=False, balance=51500.0, trailing_threshold=49000.0)
+    await daemon.process_signal("apex", test_nt8_account, "MNQ", "LONG", 1, 31230.0, 31200.0, 31290.0, current_price=31230.0, score=60, setup_type="SETUP_B", is_fleet=False, balance=51500.0, trailing_threshold=49000.0)
 
     logging.info("--- STARTING TEST 2: FTMO EURUSD Long (Dynamische Tick-Ausführung) ---")
     await daemon.process_signal("ftmo", "FTMO_100K_01", "EURUSD=X", "LONG", 2.5, 1.0850, 1.0820, 1.0910, current_price=1.0850, score=70, setup_type="SETUP_B", balance=100000.0, account_size=100000.0, daily_buffer=4000.0, max_dd_buffer=8000.0)
@@ -5201,7 +5304,7 @@ async def run_test_battery():
     logging.info(f"Test 5: Signal Spooler hat die Datei abgearbeitet (in pending existiert: {signal_file.exists()})")
 
     logging.info("--- STARTING TEST 6: Signal Spooler MODIFY_STOP Test ---")
-    journal_path = script_dir / "users" / "admin" / "trade_journal.csv"
+    journal_path = daemon._get_user_dir() / "trade_journal.csv"
     has_open_mnq = False
     if journal_path.exists():
         try:
@@ -5218,14 +5321,14 @@ async def run_test_battery():
         logging.info("Test 6: Seede synthetischen OPEN MNQ-Trade für isolierten Wochenend-Test...")
         seed_payload = {
             "broker_order_id": "TEST_SEED_12345",
-            "account_name": "DEMO9866266",
+            "account_name": test_nt8_account,
             "symbol": "MNQ",
             "direction": "Short",
             "execution_price": 31230.0,
             "sl_price": 31260.0,
             "tp_price": 31170.0,
             "qty": 1,
-            "username": "admin"
+            "username": EXECUTOR_USER
         }
         daemon._write_to_journal(seed_payload)
 
@@ -5233,10 +5336,10 @@ async def run_test_battery():
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "action": "MODIFY_STOP",
         "account_type": "apex",
-        "account_id": "DEMO9866266",
+        "account_id": test_nt8_account,
         "symbol": "MNQ",
         "new_sl": 31240.0,
-        "username": "admin"
+        "username": EXECUTOR_USER
     }
     
     unique_mod_name = f"sig_mod_{uuid.uuid4().hex[:8]}.json"
@@ -5293,14 +5396,14 @@ async def run_test_battery():
         # Seede synthetischen Trade
         seed_payload = {
             "broker_order_id": "TEST_FLATTEN_99999",
-            "account_name": "DEMO9866266",
+            "account_name": test_nt8_account,
             "symbol": "MNQ",
             "direction": "LONG",
             "execution_price": 31200.0,
             "sl_price": 31100.0,
             "tp_price": 31300.0,
             "qty": 1,
-            "username": "admin"
+            "username": EXECUTOR_USER
         }
         daemon._write_to_journal(seed_payload)
 
@@ -5308,11 +5411,11 @@ async def run_test_battery():
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "action": "FLATTEN_POSITION",
             "account_type": "apex",
-            "account_id": "DEMO9866266",
+            "account_id": test_nt8_account,
             "symbol": "MNQ",
             "trade_id": "TEST_FLATTEN_99999",
             "exit_reason": "TEST_EOD_FLATTEN",
-            "username": "admin"
+            "username": EXECUTOR_USER
         }
         
         unique_flat_name = f"sig_flat_{uuid.uuid4().hex[:8]}.json"
@@ -5354,19 +5457,121 @@ async def run_test_battery():
                     tmp_journal.replace(journal_path)
                     logging.info("Test 7: Temporärer Test-Seed TEST_FLATTEN_99999 restlos aus dem Journal entfernt.")
 
+    logging.info("--- STARTING TEST 7b: FLATTEN_POSITION Netto-Deal-PnL (MT5 Mock) ---")
+    orig_t7b_flatten = daemon.ftmo.flatten_position
+    orig_t7b_report = daemon.reporter.report_step_flatten
+    t7b_reported = []
+    t7b_flat_name = f"sig_flat_netpnl_{uuid.uuid4().hex[:8]}.json"
+
+    async def _mock_t7b_flatten_position(account_id: str, symbol: str, order_id: str = "", **kwargs) -> dict:
+        return {
+            "status": "FILLED",
+            "price": 1.2750,
+            "qty": 0.5,
+            "ticket": 777771,
+            "has_net_pnl": True,
+            "net_pnl": 44.15,
+        }
+
+    async def _mock_t7b_report_step_flatten(account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str):
+        t7b_reported.append((account_id, symbol, exit_price, exit_reason, pnl_str))
+
+    try:
+        daemon.ftmo.flatten_position = _mock_t7b_flatten_position
+        daemon.reporter.report_step_flatten = _mock_t7b_report_step_flatten
+
+        t7b_seed_payload = {
+            "broker_order_id": "TEST_FLATTEN_NETPNL_77777",
+            "account_name": "FTMO_TEST",
+            "symbol": "GBPUSD=X",
+            "direction": "LONG",
+            "execution_price": 1.2700,
+            "sl_price": 1.2650,
+            "tp_price": 1.2800,
+            "qty": 0.5,
+            "username": EXECUTOR_USER
+        }
+        daemon._write_to_journal(t7b_seed_payload)
+
+        t7b_signal = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action": "FLATTEN_POSITION",
+            "account_type": "ftmo",
+            "account_id": "FTMO_TEST",
+            "symbol": "GBPUSD=X",
+            "trade_id": "TEST_FLATTEN_NETPNL_77777",
+            "exit_reason": "TEST_NET_PNL_FLATTEN",
+            "username": EXECUTOR_USER
+        }
+        t7b_flat_file = daemon.dir_pending / t7b_flat_name
+        t7b_flat_tmp = t7b_flat_file.with_suffix(".tmp")
+        with open(t7b_flat_tmp, "w", encoding="utf-8") as f:
+            json.dump(t7b_signal, f, indent=4)
+        t7b_flat_tmp.replace(t7b_flat_file)
+
+        t7b_exec_file = daemon.dir_executed / t7b_flat_name
+        for _ in range(20):
+            if t7b_exec_file.exists():
+                break
+            await asyncio.sleep(0.25)
+
+        assert t7b_exec_file.exists(), "Test 7b: Netto-PnL FLATTEN_POSITION wurde nicht nach 03_executed verschoben!"
+
+        t7b_row = None
+        if journal_path.exists():
+            with JournalLock(journal_path):
+                with open(journal_path, 'r', encoding='utf-8-sig') as f:
+                    for row in csv.DictReader(f):
+                        if str(row.get("id", "")).strip() == "TEST_FLATTEN_NETPNL_77777":
+                            t7b_row = row
+                            break
+
+        assert t7b_row is not None, "Test 7b: Temporärer Journal-Eintrag TEST_FLATTEN_NETPNL_77777 nicht gefunden!"
+        assert str(t7b_row.get("status", "")).strip().upper() == "CLOSED", f"Test 7b: Erwartet CLOSED, erhalten: {t7b_row.get('status')}"
+        assert str(t7b_row.get("pnl_eur", "")).strip() == "44.15", f"Test 7b: Erwartet pnl_eur='44.15', erhalten: '{t7b_row.get('pnl_eur')}'"
+        assert len(t7b_reported) == 1, f"Test 7b: Erwartet genau 1 report_step_flatten Aufruf, erhalten: {len(t7b_reported)}"
+        assert t7b_reported[0][4] == "44.15 €", f"Test 7b: Erwartet '44.15 €' für report_step_flatten, erhalten: '{t7b_reported[0][4]}'"
+        logging.info("Test 7b: Netto-Deal-PnL Pfad (44.15 / 44.15 €) erfolgreich verifiziert.")
+    finally:
+        daemon.ftmo.flatten_position = orig_t7b_flatten
+        daemon.reporter.report_step_flatten = orig_t7b_report
+        if journal_path.exists():
+            with JournalLock(journal_path):
+                with open(journal_path, 'r', encoding='utf-8-sig') as f:
+                    reader = csv.reader(f)
+                    raw_rows = list(reader)
+                if raw_rows:
+                    header = raw_rows[0]
+                    rows_dict = [dict(zip(header, line)) for line in raw_rows[1:] if len(line) == len(header)]
+                    clean_rows = [r for r in rows_dict if str(r.get("id", "")) != "TEST_FLATTEN_NETPNL_77777"]
+                    tmp_journal = journal_path.with_suffix(".tmp")
+                    with open(tmp_journal, 'w', newline='', encoding='utf-8') as f:
+                        writer = csv.DictWriter(f, fieldnames=header)
+                        writer.writeheader()
+                        writer.writerows(clean_rows)
+                    tmp_journal.replace(journal_path)
+                    logging.info("Test 7b: Temporärer Test-Seed TEST_FLATTEN_NETPNL_77777 restlos aus dem Journal entfernt.")
+        for q_dir in (daemon.dir_pending, daemon.dir_processing, daemon.dir_executed, daemon.dir_rejected):
+            t7b_artifact = q_dir / t7b_flat_name
+            if t7b_artifact.exists():
+                try:
+                    t7b_artifact.unlink()
+                except OSError:
+                    pass
+
     logging.info("--- STARTING TEST 8: Broker-Sync Guard Test ---")
     try:
         # Seede synthetischen OPEN Trade
         seed_payload = {
             "broker_order_id": "TEST_SYNC_88888",
-            "account_name": "DEMO9866266",
+            "account_name": test_nt8_account,
             "symbol": "MNQ",
             "direction": "LONG",
             "execution_price": 31200.0,
             "sl_price": 31100.0,
             "tp_price": 31300.0,
             "qty": 1,
-            "username": "admin"
+            "username": EXECUTOR_USER
         }
         daemon._write_to_journal(seed_payload)
         
@@ -5731,7 +5936,7 @@ async def run_test_battery():
         if "TELEMETRY_JOURNAL_ENDPOINT_URL" in os.environ:
             del os.environ["TELEMETRY_JOURNAL_ENDPOINT_URL"]
 
-        TELEMETRY_ENDPOINT_URL = "https://invarix.de/api/telemetry/fleet"
+        TELEMETRY_ENDPOINT_URL = "https://example.invalid/api/telemetry/fleet"
         assert daemon._resolve_journal_telemetry_url().endswith("/api/telemetry/journal"), "Test 12: Journal-URL-Auflösung fehlgeschlagen!"
 
         daemon._telemetry_enabled = True
@@ -5757,6 +5962,24 @@ async def run_test_battery():
         daemon._telemetry_enabled = False
         daemon._journal_telemetry_dirty = False
         daemon._journal_telemetry_flight_active = False
+
+    logging.info("--- STARTING TEST 13: Log-Secret-Masking Selbsttest ---")
+    sample_tg_url = "https://api.telegram.org/bot123456789:ABCdef_GhI-123/getUpdates"
+    masked_tg_url = _mask_sensitive_text(sample_tg_url)
+    assert masked_tg_url == "https://api.telegram.org/bot***REDACTED***/getUpdates", (
+        f"Test 13: Telegram-URL-Maskierung fehlgeschlagen: {masked_tg_url}"
+    )
+
+    t13_old_secret = TELEMETRY_SECRET_TOKEN
+    try:
+        TELEMETRY_SECRET_TOKEN = "INVARIX_TEST_SECRET_987654"
+        masked_secret_msg = _mask_sensitive_text("Bearer INVARIX_TEST_SECRET_987654 abgelehnt")
+        assert masked_secret_msg == "Bearer ***REDACTED*** abgelehnt", (
+            f"Test 13: Secret-String-Maskierung fehlgeschlagen: {masked_secret_msg}"
+        )
+    finally:
+        TELEMETRY_SECRET_TOKEN = t13_old_secret
+    logging.info("Test 13: Log-Secret-Masking Selbsttest erfolgreich.")
 
     logging.info("Beende Testbatterie, räume Tasks auf...")
     daemon.kill_event.set()
