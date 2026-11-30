@@ -1,0 +1,51 @@
+{
+    "watchlist": [
+        "M6E",
+        "GBPUSD",
+        "EURUSD",
+        "MGC",
+        "USDJPY",
+        "MCL",
+        "MNQ"
+    ],
+    "telegram_chat_id": "DEINE_TELEGRAM_CHAT_ID",
+    "min_score": 60,
+    "lab_accounts": {
+        "mffu_eod": {
+            "name": "MFFU EOD Auto",
+            "account_type": "eod_futures",
+            "exit_profile": "eod_futures",
+            "execution_mode": "SEMI_AUTO",
+            "risk_gear": "EVAL_TURBO",
+            "broker_account_id": "DEINE_NT8_KONTONUMMER",
+            "capital": 100000.0,
+            "daily_loss_limit": 0.0,
+            "max_trailing_dd": 3000.0,
+            "currency": "USD",
+            "min_score": 60,
+            "tickers": [
+                "M6E",
+                "MGC",
+                "MCL",
+                "MNQ"
+            ]
+        },
+        "ftmo_swing": {
+            "name": "FTMO Swing Auto",
+            "account_type": "ftmo",
+            "exit_profile": "ftmo_swing",
+            "execution_mode": "SEMI_AUTO",
+            "broker_account_id": "DEINE_FTMO_MT5_KONTONUMMER",
+            "capital": 80000.0,
+            "daily_loss_limit": 4000.0,
+            "max_trailing_dd": 8000.0,
+            "currency": "EUR",
+            "min_score": 60,
+            "tickers": [
+                "EURUSD",
+                "GBPUSD",
+                "USDJPY"
+            ]
+        }
+    }
+}

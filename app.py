@@ -2017,17 +2017,17 @@ def get_profile_display_name(prof_key):
 def get_asset_strategy_recommendation(symbol):
     sym = str(symbol).upper().strip()
     if sym in ['NQ=F', 'MNQ']:
-        return {"label": "🟢 Validierter Prop-Leader", "konto_typ": "Apex Prop-Desk (50k) / EOD-Futures (MFFU)", "profil": "Target-Lock Intraday (Apex)", "valid_profiles": ["apex_lock", "eod_futures"], "timeframe": "1h (RTH 15:30–21:30 MEZ)", "hinweis": "Striktes Apex Target-Lock (+2.0 R). EOD-Glattstellung vor 22:00 Uhr MEZ zwingend. Im Privatdepot ab 15.000 € Kontogröße zulässig."}
+        return {"label": "🟢 Validierter Prop-Leader", "konto_typ": "EOD-Futures Prop-Desk (MFFU / Tradeify)", "profil": "EOD-Futures Prop-Desk (MFFU / Tradeify)", "valid_profiles": ["apex_lock", "eod_futures"], "timeframe": "1h (15:30–20:30 MEZ)", "hinweis": "Micro Nasdaq (MNQ) im EOD-Futures Prop-Desk. Max-SL <= 62,5 Pkt. sowie EOD-Flatten 22:00 MEZ (16:00 ET) zwingend beachten."}
     elif sym in ['6E=F', 'M6E', '6E']:
         return {"label": "🟢 Validierter EOD-FX-Future (M6E)", "konto_typ": "EOD-Futures Prop-Desk (MFFU / Tradeify)", "profil": "EOD-Futures Prop-Desk (MFFU / Tradeify)", "valid_profiles": ["eod_futures"], "timeframe": "4h (13:00–18:00 MEZ)", "hinweis": "Micro Euro FX (M6E) im EOD-Futures Prop-Desk. Max-SL <= 0,0160 sowie EOD-Flatten 22:00 MEZ zwingend beachten."}
     elif sym in ['USDJPY=X', 'GBPUSD=X', 'JPY=X', 'GBP=X']:
-        return {"label": "🟢 Validierter Forex-Swing", "konto_typ": "FTMO Prop-Desk (50k)", "profil": "Forex Swing-Runner (FTMO)", "valid_profiles": ["ftmo_swing"], "timeframe": "4h", "hinweis": "Strikte 5% Sizing-Regel vom Daily Loss. Freier Trendauslauf (kein starres Apex-EOD)."}
+        return {"label": "🟢 Validierter Forex-Swing", "konto_typ": "FTMO Prop-Desk (Forex Swing)", "profil": "Forex Swing-Runner (FTMO)", "valid_profiles": ["ftmo_swing"], "timeframe": "4h", "hinweis": "Strikte 5% Sizing-Regel vom Daily Loss. Freier Trendauslauf ohne tägliches EOD-Flatten (Wochenendschluss Fr 21:30 MEZ)."}
     elif sym == 'EURUSD=X':
-        return {"label": "🟢 Validierter London/NY Overlap", "konto_typ": "FTMO Prop-Desk (50k)", "profil": "Forex Swing-Runner (FTMO)", "valid_profiles": ["ftmo_swing"], "timeframe": "1h (13:00–18:00 MEZ)", "hinweis": "Nur im 1h-Takt während der Überlappung handeln (4h empirisch ungeeignet)."}
+        return {"label": "🟢 Validierter London/NY Overlap", "konto_typ": "FTMO Prop-Desk (Forex Swing)", "profil": "Forex Swing-Runner (FTMO)", "valid_profiles": ["ftmo_swing"], "timeframe": "1h (13:00–18:00 MEZ)", "hinweis": "Nur im 1h-Takt während der Überlappung handeln (4h empirisch ungeeignet)."}
     elif sym in ['CL=F', 'MCL']:
-        return {"label": "🟢 Validierter Rohstoff (Dual: Apex Intraday & Privat-Swing)", "konto_typ": "Apex Prop-Desk (MCL) / EOD-Futures (MFFU) ODER Privates Depot (CL=F)", "profil": "Target-Lock Intraday (Apex) / Scale-Out Defensiv", "valid_profiles": ["apex_lock", "eod_futures", "commodity_scale", "apex_commodity_scale"], "timeframe": "1h Intraday (14:30–17:30 MEZ) ODER 4h Swing", "hinweis": "Auf Apex als MCL-Micro via RESONO (EOD-Exit vor 20:15 MEZ zwingend). Auf EOD-Futures (MFFU) 4h bis Max-SL <= 2,50. Im Privatdepot als Mehrtages-Swing handelbar."}
+        return {"label": "🟢 Validierter Rohstoff (EOD-Futures & Privat-Swing)", "konto_typ": "EOD-Futures Prop-Desk (MFFU / Tradeify) ODER Privates Depot (CL=F)", "profil": "EOD-Futures Prop-Desk (MFFU / Tradeify) / Scale-Out Defensiv", "valid_profiles": ["apex_lock", "eod_futures", "commodity_scale", "apex_commodity_scale"], "timeframe": "4h (09:00–18:00 MEZ EOD-Futures ODER Mehrtages-Swing)", "hinweis": "Auf EOD-Futures (MFFU) als MCL (4h, Score >= 70, Max-SL <= 2,50, EOD-Flatten 22:00 MEZ). Im Privatdepot als Mehrtages-Swing handelbar."}
     elif sym in ['GC=F', 'MGC']:
-        return {"label": "⚖️ Edelmetall-Swing (Privat-Alpha / EOD-Futures)", "konto_typ": "Privates Vermögenskonto / EOD-Futures Prop-Desk (MFFU)", "profil": "Rohstoff-Runner (Privat-Alpha)", "valid_profiles": ["commodity_alpha", "eod_futures"], "timeframe": "1h (London-Session 09:00–18:00 MEZ)", "hinweis": "Freier Trendlauf ohne Scale-Out. Für 50k-Apex gesperrt; auf EOD-Futures (MFFU) nur Setup B (1h, Max-SL <= 25,0, EOD 22:00 MEZ) zugelassen."}
+        return {"label": "⚖️ Edelmetall-Swing (Privat-Alpha / EOD-Futures)", "konto_typ": "Privates Vermögenskonto / EOD-Futures Prop-Desk (MFFU)", "profil": "Rohstoff-Runner (Privat-Alpha)", "valid_profiles": ["commodity_alpha", "eod_futures"], "timeframe": "1h (London-Session 09:00–18:00 MEZ)", "hinweis": "Freier Trendlauf ohne Scale-Out. Auf EOD-Futures (MFFU) nur Setup B (1h, Score >= 65, Max-SL <= 25,0, EOD 22:00 MEZ) zugelassen."}
     elif any(ext in sym for ext in ["-USD", "-EUR", "-GBP", "-USDT", "-CHF", "BTC", "ETH", "SOL", "NEAR"]):
         return {"label": "🪙 Krypto-DNA (Volatilitäts-Modus)", "konto_typ": "Privates Krypto-Portfolio (Bybit/IBKR)", "profil": "Home-Run Trend (Maximal-Alpha)", "valid_profiles": ["private_alpha"], "timeframe": "1d", "hinweis": "Streng für Prop-Trading verboten! Kein BE vor +1.5 R, weiter 3.5x ATR Trailing-Stop."}
     elif not sym.endswith("=F") and not sym.endswith("=X") and not sym.startswith("^"):
@@ -2327,15 +2327,14 @@ with st.expander("📖 Schnellstart-Anleitung & Kader-Spickzettel", expanded=Fal
     ---
     ### 📋 Master-Kader & Profil-Spickzettel (Welches Setup wohin gehört)
     **🏢 Fremdkapital / Prop-Challenges (tax_category: prop_firm):**
-    * **Apex 50k:** Ticker `NQ=F` (1h, RTH 15:30–21:30 MEZ) & `MCL` (Micro WTI Crude Oil) (1h, Pit-Session 14:30–17:30 MEZ, EOD-Hard-Exit vor 20:15 MEZ) | Profil: **Target-Lock Intraday (apex_lock)** gesteuert durch RESONO.
-    * **FTMO 50k (Majors):** Ticker `USDJPY=X` & `GBPUSD=X` (4h) | Profil: **Forex Swing-Runner (ftmo_swing)** mit 5% Daily-Loss Sizing.
-    * **FTMO 50k (EURUSD):** Ticker `EURUSD=X` (1h, London/NY-Overlap 13:00–18:00 MEZ) | Setup A (Reversal, Score ≥ 70) | Profil: **Forex Swing-Runner (ftmo_swing)** mit 5% Daily-Loss Sizing. (Strikte Kernliquidität beachten!)
+    * **FTMO Swing (80k / 100k) (Majors):** Ticker `USDJPY=X` & `GBPUSD=X` (4h) | Profil: **Forex Swing-Runner (ftmo_swing)** mit 5% Daily-Loss Sizing.
+    * **FTMO Swing (80k / 100k) (EURUSD):** Ticker `EURUSD=X` (1h, London/NY-Overlap 13:00–18:00 MEZ) | Setup A (Reversal, Score ≥ 70) | Profil: **Forex Swing-Runner (ftmo_swing)** mit 5% Daily-Loss Sizing. (Strikte Kernliquidität beachten!)
     * **MFFU 100k EOD:** Ticker `M6E` (4h, Max-SL ≤ 0,0160), `MGC` (1h, nur Setup B, Max-SL ≤ 25,0), `MCL` (4h, Max-SL ≤ 2,50), `MNQ` (1h, Max-SL ≤ 62,5) | EOD-Flatten 22:00 MEZ | Profil: **EOD-Futures Prop-Desk (eod_futures)** | Gänge: `EVAL_TURBO` 0,35 % / `FUNDED_SHIELD` 0,25 %.
 
     **👤 Privates Cashflow- & Alpha-Depot (tax_category: private):**
     * **High-Beta Tech & Growth (z.B. NVDA, PLTR, AAPL auf 4h, RTH 15:30–22:00 MEZ):** Ausschließlich Setup B Trend-Pullbacks über EMA 200. Profil: **Defensiv-Swing (defensive_swing)** für frühe Gewinnsicherung (+1.0 R) oder **Home-Run Trend (private_alpha)** für freie Mega-Trends.
     * **Träge Dividendentitel & Low-Beta (ATR < 1.8%):** Automatisch gesperrt. Binden totes Kapital und sind für unser Swing-System ungeeignet.
-    * **Rohöl (CL=F auf 4h, Pit-Session 14:30–20:30 MEZ):** Profil **Scale-Out Defensiv (Rohstoff-Swing)** – Exklusiv für Mehrtages-Swings im privaten Depot (Apex verbietet Overnight-Positionen).
+    * **Rohöl (CL=F auf 4h, Pit-Session 14:30–20:30 MEZ):** Profil **Scale-Out Defensiv (Rohstoff-Swing)** – Exklusiv für Mehrtages-Swings im privaten Depot.
     * **Gold (GC=F auf 1h, London/NY 09:00–18:00 MEZ):** Profil **Rohstoff-Runner (Privat-Alpha)** (volle Swings, kein TP-Deckel).
 
     ⚠️ **Wichtiger Grundsatz zu Score-Werten (Ziel-Korridor-Disziplin):**
@@ -6398,8 +6397,15 @@ with tab_dict["lab"]:
         
     active_acc = accounts[st.session_state.active_lab_account]
     cur_mode = active_acc.get("execution_mode", "CO_PILOT")
-    if st.session_state.get("role") != "admin" and cur_mode in ["LIVE_AUTO", "SEMI_AUTO"]:
-        cur_mode = "CO_PILOT"
+    is_private_swing_acc = (
+        active_acc.get("tax_category", "private") == "private"
+        and active_acc.get("exit_profile", "") not in ["apex_lock", "ftmo_swing", "eod_futures"]
+    )
+    if st.session_state.get("role") != "admin":
+        if cur_mode == "LIVE_AUTO":
+            cur_mode = "CO_PILOT"
+        elif cur_mode == "SEMI_AUTO" and not is_private_swing_acc:
+            cur_mode = "CO_PILOT"
     if active_acc.get("exit_profile") == "eod_futures" and cur_mode == "LIVE_AUTO":
         cur_mode = "SEMI_AUTO"
         
@@ -6544,7 +6550,13 @@ with tab_dict["lab"]:
         
         # --- COCKPIT-MODUS-BANNER ---
         cur_mode = active_acc.get("execution_mode", "CO_PILOT")
-        if st.session_state.get("role") != "admin" and cur_mode in ["LIVE_AUTO", "SEMI_AUTO"]:
+        is_private_swing_banner = (
+            active_acc.get("tax_category", "private") == "private"
+            and active_acc.get("exit_profile", "") not in ["apex_lock", "ftmo_swing", "eod_futures"]
+        )
+        if st.session_state.get("role") != "admin" and (
+            cur_mode == "LIVE_AUTO" or (cur_mode == "SEMI_AUTO" and not is_private_swing_banner)
+        ):
             cur_mode = "CO_PILOT"
             active_acc["execution_mode"] = "CO_PILOT"
             st.session_state.config["lab_accounts"][st.session_state.active_lab_account]["execution_mode"] = "CO_PILOT"
@@ -6561,7 +6573,10 @@ with tab_dict["lab"]:
             glow_color, glow_shadow = "#EF4444", "0 0 16px rgba(239, 68, 68, 0.8), 0 0 32px rgba(239, 68, 68, 0.4)"
         elif cur_mode == "SEMI_AUTO":
             bg_col, border_col = "rgba(245, 158, 11, 0.15)", "#F59E0B"
-            mode_text = "🟡 SEMI-AUTO — TELEGRAM-FREIGABE (1-KLICK)"
+            if active_acc.get("tax_category", "private") == "private":
+                mode_text = "🟡 SWING SEMI-AUTO — TELEGRAM 2-STUFEN-FREIGABE (FILL-QUITTUNG)"
+            else:
+                mode_text = "🟡 SEMI-AUTO — TELEGRAM-FREIGABE (1-KLICK)"
             glow_color, glow_shadow = "#F59E0B", "0 0 14px rgba(245, 158, 11, 0.75)"
         elif cur_mode == "CO_PILOT":
             bg_col, border_col = "rgba(59, 130, 246, 0.15)", "#3B82F6"
@@ -7034,10 +7049,21 @@ with tab_dict["lab"]:
                             
                             # 1. Modus des Zielkontos ermitteln
                             account_exec_mode = "CO_PILOT"
+                            is_prop_scaleout_acc = False
+                            _prop_scaleout_kws = ("ftmo", "apex", "eod_futures", "mffu", "tradeify")
                             for _, a_data in st.session_state.config.get("lab_accounts", {}).items():
                                 if a_data.get("name") == row['account_name']:
                                     account_exec_mode = a_data.get("execution_mode", "CO_PILOT")
+                                    _so_tax = str(a_data.get("tax_category", "")).strip().lower()
+                                    _so_prof = str(a_data.get("exit_profile", "")).strip().lower()
+                                    _so_probe = f"{a_data.get('name', '')} {a_data.get('broker_profile', '')}".lower()
+                                    is_prop_scaleout_acc = (
+                                        _so_tax == "prop_firm"
+                                        or _so_prof in ["apex_lock", "eod_futures", "ftmo_swing"]
+                                        or any(kw in _so_probe for kw in _prop_scaleout_kws)
+                                    )
                                     break
+                            use_daemon_scaleout = (account_exec_mode in ["LIVE_AUTO", "SEMI_AUTO"]) and is_prop_scaleout_acc
                             
                             def is_order_in_flight(orig_id: str) -> bool:
                                 pending_d = os.getenv("INVARIX_PENDING_DIR") or os.path.join(BASE_DIR, "signals", "01_pending")
@@ -7113,7 +7139,7 @@ with tab_dict["lab"]:
                                 so_disabled = in_flight
                                 if in_flight:
                                     popover_lbl = "⏳ Order in Ausführung..."
-                                elif account_exec_mode in ["LIVE_AUTO", "SEMI_AUTO"]:
+                                elif use_daemon_scaleout:
                                     popover_lbl = "⚖️ Scale-Out"
                                 else:
                                     popover_lbl = "⚖️ Co-Pilot Scale-Out"
@@ -7121,7 +7147,7 @@ with tab_dict["lab"]:
                             so_nonce = st.session_state.so_nonce_dict.get(orig_id_str, 0)
 
                             with st.popover(popover_lbl, disabled=so_disabled, help=popover_help, use_container_width=True, key=f"pop_so_{orig_id_str}_{so_nonce}"):
-                                if account_exec_mode in ["LIVE_AUTO", "SEMI_AUTO"]:
+                                if use_daemon_scaleout:
                                     st.markdown("**⚖️ Teilverkauf & Runner auf Net-BE**")
                                 else:
                                     st.markdown("**⚖️ Co-Pilot Scale-Out & Net-BE**")
@@ -7176,7 +7202,7 @@ with tab_dict["lab"]:
                                 elif is_crypto: asset_unit = "Coins"
                                 else: asset_unit = "Stück (Aktien)"
 
-                                if account_exec_mode not in ["LIVE_AUTO", "SEMI_AUTO"]:
+                                if not use_daemon_scaleout:
                                     qty_fmt_sold = f"{sold_qty_dyn:g}" if is_future else (f"{sold_qty_dyn:.4f}" if is_crypto else f"{sold_qty_dyn:.2f}")
                                     qty_fmt_rest = f"{rest_qty_dyn:g}" if is_future else (f"{rest_qty_dyn:.4f}" if is_crypto else f"{rest_qty_dyn:.2f}")
                                     
@@ -7194,7 +7220,7 @@ with tab_dict["lab"]:
                                     key=f"so_p_{row['id']}_{idx}"
                                 )
                                 
-                                btn_label = "⚡ Twin-Split ausführen" if account_exec_mode in ["LIVE_AUTO", "SEMI_AUTO"] else "✅ Im Broker ausgeführt & Journal teilen"
+                                btn_label = "⚡ Twin-Split ausführen" if use_daemon_scaleout else "✅ Im Broker ausgeführt & Journal teilen"
                                 
                                 if st.button(btn_label, key=f"btn_so_exec_{row['id']}_{idx}", type="primary", use_container_width=True):
                                     st.session_state.so_nonce_dict[orig_id_str] = so_nonce + 1
@@ -7265,7 +7291,7 @@ with tab_dict["lab"]:
                                                 try: os.remove(tmp_s)
                                                 except OSError: pass
                                                 
-                                    if account_exec_mode in ["LIVE_AUTO", "SEMI_AUTO"]:
+                                    if use_daemon_scaleout:
                                         # 2. Spooler-Queue: Atomares Compound-Signal
                                         pending_dir_so = os.getenv("INVARIX_PENDING_DIR") or os.path.join(BASE_DIR, "signals", "01_pending")
                                         os.makedirs(pending_dir_so, exist_ok=True)
@@ -7575,7 +7601,7 @@ with tab_dict["lab"]:
                         new_risk = st.number_input("Risiko pro Trade (%)", value=float(active_acc.get("risk_pct", 1.0)), step=0.1, key=f"risk_{active_acc['id']}")
                 with c_s4: 
                     broker_options = [
-                        "Apex / Tradovate (Futures Insti-Rate)",
+                        "MFFU / Tradovate (Futures Insti-Rate)",
                         "FTMO / MetaTrader 5 (Forex Raw Spread)",
                         "Interactive Brokers / Flatex (Aktien Flat)",
                         "Bybit / Krypto-Börse (0.06% / 0.02%)",
@@ -7584,14 +7610,14 @@ with tab_dict["lab"]:
                     ]
                     current_broker = active_acc.get("broker_profile", "Bitpanda Fusion (0.10% / 0.05%)")
                     
-                    if current_broker == "Apex / CME Futures (Insti-Rate)": current_broker = "Apex / Tradovate (Futures Insti-Rate)"
+                    if current_broker in ["Apex / CME Futures (Insti-Rate)", "Apex / Tradovate (Futures Insti-Rate)"]: current_broker = "MFFU / Tradovate (Futures Insti-Rate)"
                     elif current_broker == "FTMO / Forex (Raw Spread)": current_broker = "FTMO / MetaTrader 5 (Forex Raw Spread)"
                     elif current_broker == "Aktien Broker (1.00 € Flat)": current_broker = "Interactive Brokers / Flatex (Aktien Flat)"
                     
                     if current_broker not in broker_options:
                         if "Fusion" in current_broker: current_broker = "Bitpanda Fusion (0.10% / 0.05%)"
                         elif "Retail" in current_broker: current_broker = "Bitpanda Retail (1.49% Spread)"
-                        elif "Apex" in current_broker: current_broker = "Apex / Tradovate (Futures Insti-Rate)"
+                        elif "Apex" in current_broker: current_broker = "MFFU / Tradovate (Futures Insti-Rate)"
                         elif "FTMO" in current_broker: current_broker = "FTMO / MetaTrader 5 (Forex Raw Spread)"
                         elif "Flat" in current_broker or "Interactive" in current_broker: current_broker = "Interactive Brokers / Flatex (Aktien Flat)"
                         elif "Bybit" in current_broker: current_broker = "Bybit / Krypto-Börse (0.06% / 0.02%)"
@@ -7617,9 +7643,8 @@ with tab_dict["lab"]:
                 with c_s7: new_comp = st.selectbox("Zinseszins", ["active", "inactive"], index=["active", "inactive"].index(active_acc.get("compounding", "inactive")), key=f"comp_{active_acc['id']}")
                 
                 prop_profiles = {
-                    "Target-Lock Intraday (Apex)": "apex_lock",
-                    "Forex Swing-Runner (FTMO)": "ftmo_swing",
-                    "EOD-Futures Prop-Desk (MFFU / Tradeify)": "eod_futures"
+                    "EOD-Futures Prop-Desk (MFFU / Tradeify)": "eod_futures",
+                    "Forex Swing-Runner (FTMO)": "ftmo_swing"
                 }
                 private_profiles = {
                     "Home-Run Trend (Maximal-Alpha)": "private_alpha",
@@ -7630,6 +7655,7 @@ with tab_dict["lab"]:
                 cur_prof = active_acc.get("exit_profile", "prop_guard")
                 if cur_prof == "prop_guard": cur_prof = "defensive_swing"
                 elif cur_prof == "apex_commodity_scale": cur_prof = "commodity_scale"
+                elif cur_prof == "apex_lock": cur_prof = "eod_futures"
                 
                 available_profiles = prop_profiles if live_tax_cat == "prop_firm" else private_profiles
                 labels = list(available_profiles.keys())
@@ -7668,7 +7694,10 @@ with tab_dict["lab"]:
                         else:
                             exec_opts = ["LIVE_AUTO", "SEMI_AUTO", "CO_PILOT", "EXPERIMENT"]
                     else:
-                        exec_opts = ["CO_PILOT", "EXPERIMENT"]
+                        if live_tax_cat == "private" and eff_exit_profile not in ["apex_lock", "ftmo_swing", "eod_futures"]:
+                            exec_opts = ["SEMI_AUTO", "CO_PILOT", "EXPERIMENT"]
+                        else:
+                            exec_opts = ["CO_PILOT", "EXPERIMENT"]
 
                     cur_exec = active_acc.get("execution_mode", "CO_PILOT")
                     if is_eod_exec_lock and st.session_state.get("role") == "admin":
@@ -7686,8 +7715,29 @@ with tab_dict["lab"]:
                     new_exec_mode = st.selectbox("Ausführungs-Modus", exec_opts, index=exec_opts.index(cur_exec), key=exec_key)
                     if is_eod_exec_lock and st.session_state.get("role") == "admin":
                         st.caption("🔒 EOD-Futures: LIVE_AUTO gesperrt (nur SEMI_AUTO / CO_PILOT)")
+                    if new_exec_mode == "SEMI_AUTO" and live_tax_cat == "private":
+                        st.caption("📲 Swing SEMI-AUTO: Setups kommen per Swing-Bot auf Telegram (2-Stufen-Freigabe mit Fill-Kurs-Eingabe).")
+                        _pf_path_exec = get_user_file("user_profile.json")
+                        _tg_chat_id_exec = ""
+                        if os.path.exists(_pf_path_exec):
+                            try:
+                                with open(_pf_path_exec, "r", encoding="utf-8") as _f_pf_exec:
+                                    _tg_chat_id_exec = str(json.load(_f_pf_exec).get("telegram_chat_id", "")).strip()
+                            except Exception:
+                                _tg_chat_id_exec = ""
+                        if not _tg_chat_id_exec or _tg_chat_id_exec.lower() == "none":
+                            st.warning("⚠️ Bitte hinterlege zuerst deine Telegram Chat-ID in der linken Seitenleiste und starte den Swing-Bot mit /start.")
 
                 if st.button("💾 Kontodaten speichern", use_container_width=True, key=f"btn_save_acc_{active_acc['id']}"):
+                    if st.session_state.get("role") != "admin":
+                        is_private_swing_save = (
+                            new_tax_cat_val == "private"
+                            and chosen_exit_profile not in ["apex_lock", "ftmo_swing", "eod_futures"]
+                        )
+                        if new_exec_mode == "LIVE_AUTO":
+                            new_exec_mode = "CO_PILOT"
+                        elif new_exec_mode == "SEMI_AUTO" and not is_private_swing_save:
+                            new_exec_mode = "CO_PILOT"
                     if chosen_exit_profile == "eod_futures" and new_exec_mode == "LIVE_AUTO":
                         new_exec_mode = "SEMI_AUTO"
                     prev_exit_profile = active_acc.get("exit_profile")
@@ -9833,7 +9883,7 @@ with tab_fleet:
         if snapshot_mode == "FALLBACK":
             st.info("📡 Noch kein Live-Snapshot vom Netcup-Host vorhanden. Prop-Desks erscheinen automatisch nach dem ersten Telemetrie-Sync.")
         else:
-            st.info("⚪ Keine Prop-Konten (FTMO/Apex/EOD-Futures) im aktuellen Netcup-Snapshot gemeldet.")
+            st.info("⚪ Keine Prop-Konten (FTMO / EOD-Futures) im aktuellen Netcup-Snapshot gemeldet.")
 
     st.markdown("---")
     c_det_l, c_det_r = st.columns(2)
@@ -9914,7 +9964,7 @@ with tab_fleet:
             render_account_expander(fa, open_trades_fleet[fa["id"]])
             
     with c_det_r:
-        st.markdown("### 🏎️ Futures-Desks (Apex / EOD)")
+        st.markdown("### 🏎️ EOD-Futures-Desks (MFFU / Tradeify)")
         if not apex_accs:
             st.caption("Noch kein Live-Snapshot vom Netcup-Host." if snapshot_mode == "FALLBACK" else "Keine Futures-Konten im Snapshot.")
         for fa in apex_accs:
@@ -9942,12 +9992,13 @@ with tab_fleet:
         if df_nc_closed.empty:
             st.info("Noch keine abgeschlossenen Netcup-Prop-Trades synchronisiert.")
         else:
-            for req_col in ["account_name", "entry_date", "exit_date", "symbol", "direction", "position_size", "exit_reason", "pnl_eur", "r_multiple"]:
+            for req_col in ["account_name", "entry_date", "exit_date", "symbol", "direction", "position_size", "exit_reason", "pnl_eur", "est_fees_eur", "r_multiple"]:
                 if req_col not in df_nc_closed.columns:
-                    df_nc_closed[req_col] = 0.0 if req_col in ["pnl_eur", "r_multiple", "position_size"] else ""
+                    df_nc_closed[req_col] = 0.0 if req_col in ["pnl_eur", "est_fees_eur", "r_multiple", "position_size"] else ""
 
             df_nc_closed["account_name"] = df_nc_closed["account_name"].fillna("Unbekannt").astype(str)
             df_nc_closed["pnl_eur"] = pd.to_numeric(df_nc_closed["pnl_eur"], errors="coerce").fillna(0.0)
+            df_nc_closed["est_fees_eur"] = pd.to_numeric(df_nc_closed["est_fees_eur"], errors="coerce").fillna(0.0)
             df_nc_closed["r_multiple"] = pd.to_numeric(df_nc_closed["r_multiple"], errors="coerce").fillna(0.0)
 
             nc_acc_opts = ["Alle Prop-Konten"] + sorted(df_nc_closed["account_name"].unique().tolist())
@@ -9971,17 +10022,19 @@ with tab_fleet:
             df_nc_view = df_nc_view.sort_values(by="_sort_dt", ascending=False).drop(columns=["_sort_dt"])
 
             nc_total_pnl = float(df_nc_view["pnl_eur"].sum())
+            nc_total_fees = float(df_nc_view["est_fees_eur"].sum())
             nc_trade_cnt = len(df_nc_view)
             nc_wins = int((df_nc_view["pnl_eur"] > 0).sum())
             nc_winrate = (nc_wins / nc_trade_cnt * 100.0) if nc_trade_cnt > 0 else 0.0
 
             c_nh1, c_nh2, c_nh3 = st.columns(3)
-            c_nh1.metric("Realisierter PnL (€)", f"{nc_total_pnl:,.2f} €")
+            c_nh1.metric("Realisierter Netto-PnL (€)", f"{nc_total_pnl:,.2f} €", f"Kalk. Gebühren: {nc_total_fees:,.2f} €", delta_color="off")
             c_nh2.metric("Abgeschlossene Trades", f"{nc_trade_cnt}")
             c_nh3.metric("Winrate (%)", f"{nc_winrate:.1f} %")
 
-            df_nc_disp = df_nc_view[["account_name", "entry_date", "exit_date", "symbol", "direction", "position_size", "exit_reason", "pnl_eur", "r_multiple"]].copy()
+            df_nc_disp = df_nc_view[["account_name", "entry_date", "exit_date", "symbol", "direction", "position_size", "exit_reason", "pnl_eur", "est_fees_eur", "r_multiple"]].copy()
             df_nc_disp["pnl_eur"] = df_nc_disp["pnl_eur"].apply(lambda x: f"{x:.2f} €")
+            df_nc_disp["est_fees_eur"] = df_nc_disp["est_fees_eur"].apply(lambda x: f"{x:.2f} €")
             df_nc_disp["r_multiple"] = df_nc_disp["r_multiple"].apply(lambda x: f"{x:.2f} R")
             df_nc_disp.rename(columns={
                 "account_name": "Konto",
@@ -9991,7 +10044,8 @@ with tab_fleet:
                 "direction": "Richtung",
                 "position_size": "Größe",
                 "exit_reason": "Exit-Grund",
-                "pnl_eur": "PnL (€)",
+                "pnl_eur": "Netto-PnL (€)",
+                "est_fees_eur": "Kalk. Gebühren (€)",
                 "r_multiple": "R-Multiple"
             }, inplace=True)
 
