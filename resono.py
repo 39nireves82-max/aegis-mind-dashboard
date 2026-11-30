@@ -430,7 +430,17 @@ def evaluate_ftmo_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, Any]
     inklusive Sniper-Rehabilitationsmodus in der Roten Zone.
     """
     import math
-    account_size = float(account_dict.get("account_size", account_dict.get("initial_balance", account_dict.get("current_balance", 100000.0))))
+    raw_account_size = None
+    for size_key in ("account_size", "initial_balance", "start_cap"):
+        if account_dict.get(size_key) is not None:
+            raw_account_size = account_dict.get(size_key)
+            break
+    if raw_account_size is not None:
+        account_size = float(raw_account_size)
+    elif account_dict.get("current_balance") is not None:
+        account_size = float(account_dict.get("current_balance"))
+    else:
+        account_size = 100000.0
     current_balance = float(account_dict.get("current_balance", account_size))
     
     raw_symbol = str(signal_dict.get("ticker", signal_dict.get("symbol", "EURUSD"))).strip().upper()
@@ -535,6 +545,13 @@ def evaluate_ftmo_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, Any]
     risk_per_lot_usd = stop_distance * point_value
     raw_lots = math.floor((allocated_risk_usd / risk_per_lot_usd) * 100.0) / 100.0 if risk_per_lot_usd > 0 else 0.0
     
+    # Proportionaler Hebeldeckel (max_lots_cap)
+    raw_max_lots_cap = account_dict.get("max_lots_cap")
+    if raw_max_lots_cap is not None and float(raw_max_lots_cap) > 0.0:
+        max_lots_cap = max(0.01, math.floor(float(raw_max_lots_cap) * 100.0) / 100.0)
+    else:
+        max_lots_cap = max(0.01, math.floor((account_size / 15000.0) * 100.0) / 100.0)
+
     # Poka-Yoke Schutz gegen Lot-Aufrundung (nur aktiv wenn Trade grundsätzlich erlaubt)
     if allowed:
         if raw_lots < 0.01:
@@ -542,6 +559,9 @@ def evaluate_ftmo_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, Any]
             max_lots = 0.0
             status_code = 'SL_TOO_WIDE'
             ui_reason = 'Stop-Loss zu weit für Mikrolot-Minimum.'
+        elif raw_lots > max_lots_cap:
+            max_lots = max_lots_cap
+            ui_reason += f' [Gedrosselt durch proportionalen Hebeldeckel: max. {max_lots_cap:.2f} Lots]'
         else:
             max_lots = raw_lots
     else:
@@ -649,6 +669,43 @@ if __name__ == "__main__":
     ftmo_acc3 = {'initial_balance': 100000.0, 'day_start_balance': 100000.0, 'current_balance': 96100.0, 'has_open_position': False}
     ftmo_sig3 = {'symbol': 'EURUSD=X', 'sl_pips': 25.0, 'pip_value_per_standard_lot': 10.0}
     print(json.dumps(evaluate_ftmo_risk(ftmo_acc3, ftmo_sig3), indent=2, ensure_ascii=False), "\n")
+
+    # Szenario F4: Proportionaler Hebeldeckel (Forex)
+    ftmo_sig_tight = {'symbol': 'EURUSD=X', 'stop_distance_points': 0.00025}
+
+    ftmo_f4_80k = {
+        'start_cap': 80000.0, 'current_balance': 80324.79,
+        'daily_buffer': 4000.0, 'max_dd_buffer': 8000.0, 'has_open_position': False
+    }
+    res_f4_80k = evaluate_ftmo_risk(ftmo_f4_80k, ftmo_sig_tight)
+    assert res_f4_80k['allowed'] is True and res_f4_80k['max_lots'] == 5.33
+    assert '5.33 Lots' in res_f4_80k['ui_reason']
+
+    ftmo_f4_100k = {
+        'account_size': 100000.0, 'day_start_balance': 100000.0,
+        'current_balance': 100000.0, 'has_open_position': False
+    }
+    res_f4_100k = evaluate_ftmo_risk(ftmo_f4_100k, ftmo_sig_tight)
+    assert res_f4_100k['allowed'] is True and res_f4_100k['max_lots'] == 6.66
+    assert '6.66 Lots' in res_f4_100k['ui_reason']
+
+    ftmo_f4_400k = {
+        'account_size': 400000.0, 'day_start_balance': 400000.0,
+        'current_balance': 400000.0, 'has_open_position': False
+    }
+    res_f4_400k = evaluate_ftmo_risk(ftmo_f4_400k, ftmo_sig_tight)
+    assert res_f4_400k['allowed'] is True and res_f4_400k['max_lots'] == 26.66
+    assert '26.66 Lots' in res_f4_400k['ui_reason']
+
+    ftmo_f4_override = dict(ftmo_f4_100k, max_lots_cap=3.50)
+    res_f4_override = evaluate_ftmo_risk(ftmo_f4_override, ftmo_sig_tight)
+    assert res_f4_override['allowed'] is True and res_f4_override['max_lots'] == 3.50
+    assert '3.50 Lots' in res_f4_override['ui_reason']
+
+    res_f4_reg = evaluate_ftmo_risk(ftmo_f4_100k, {'symbol': 'EURUSD=X', 'sl_pips': 35.0})
+    assert res_f4_reg['allowed'] is True and res_f4_reg['max_lots'] == 0.71
+    assert 'Hebeldeckel' not in res_f4_reg['ui_reason']
+    print("[PASS] Szenario F4: Proportionaler Hebeldeckel (80k -> 5.33 | 100k -> 6.66 | 400k -> 26.66 | Override -> 3.50 | Regression 35 Pips -> 0.71)\n")
     print("=== MFFU EOD-FUTURES PRÜFUNG (DYNAMISCH) ===\n")
 
     # EOD-1: Frisches 100k EOD Konto mit daily_loss_limit = 0.0 -> EVAL_TURBO ($350), GREEN_FULL

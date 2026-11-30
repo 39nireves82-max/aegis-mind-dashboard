@@ -321,11 +321,12 @@ class TelegramReporter:
         msg = f"{self.DAEMON_PREFIX}🚨 <b>Stufe 4: SYSTEM-ALARM / KILL SWITCH</b>\n{alert_msg}"
         await self.send_message(msg)
 
-    async def report_step_2b_trailing(self, account_id: str, symbol: str, old_sl: float, new_sl: float, current_risk_eur: float):
+    async def report_step_2b_trailing(self, account_id: str, symbol: str, old_sl: float, new_sl: float, current_risk_eur: float, currency_symbol: str = "€"):
+        curr = str(currency_symbol or "€").strip() or "€"
         if float(current_risk_eur) <= 0.0:
-            risk_str = "0.00 € (Risk-Free)"
+            risk_str = f"0.00 {curr} (Risk-Free)"
         else:
-            risk_str = f"{float(current_risk_eur):.2f} €"
+            risk_str = f"{float(current_risk_eur):.2f} {curr}"
         
         msg = f"{self.DAEMON_PREFIX}🎯 <b>Stufe 2b: Trailing-Stop Modifiziert</b>\nKonto: <code>{account_id}</code>\nAsset: <code>{symbol}</code>\nStop: <code>{old_sl}</code> ➔ <b>{new_sl}</b>\nRestrisiko: <b>{risk_str}</b>"
         await self.send_message(msg)
@@ -334,8 +335,9 @@ class TelegramReporter:
         msg = f"{self.DAEMON_PREFIX}🛑 <b>HARD-FLATTEN VOLLZOGEN</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>"
         await self.send_message(msg)
 
-    async def report_step_3_broker_exit(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str):
-        msg = f"{self.DAEMON_PREFIX}🎯 <b>Stufe 3: Broker-Sync (SL/TP Ausstieg)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>\n• Restrisiko: <b>0.00 € (Geschlossen)</b>"
+    async def report_step_3_broker_exit(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, currency_symbol: str = "€"):
+        curr = str(currency_symbol or "€").strip() or "€"
+        msg = f"{self.DAEMON_PREFIX}🎯 <b>Stufe 3: Broker-Sync (SL/TP Ausstieg)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>\n• Restrisiko: <b>0.00 {curr} (Geschlossen)</b>"
         await self.send_message(msg)
 
     async def report_signal_rejected(self, account_id: str, symbol: str, reason: str, detail: str = ""):
@@ -834,8 +836,7 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
             ref_price = 31230.0
             logging.warning(f"NinjaTraderAdapter: Greife auf Sicherheits-Referenzkurs {ref_price} zurück (Kaltstart-Schutz).")
 
-        # Harmonisierter Multi-Asset Stop-Guard:
-        # Überschreibt Stops NUR wenn sl_price <= 0.0 (oder tp_price <= 0.0) oder der Stop auf der falschen Marktseite liegt.
+        # Harter Stop-Loss-Riegel (kein stilles Verschieben des Stop-Loss erlaubt):
         check_price = float(entry_price) if float(entry_price) > 0.0 else ref_price
         anchor_price = ref_price if ref_price > 0.0 else float(entry_price)
 
@@ -843,38 +844,49 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
         tp_price = float(tp_price)
         dir_upper = direction.upper()
 
-        wrong_side = False
+        sl_wrong_side = False
         if check_price > 0.0:
-            if dir_upper == "LONG":
-                if sl_price >= check_price or (tp_price > 0.0 and tp_price <= check_price):
-                    wrong_side = True
-            elif dir_upper == "SHORT":
-                if sl_price <= check_price or (tp_price > 0.0 and tp_price >= check_price):
-                    wrong_side = True
+            if dir_upper == "LONG" and sl_price >= check_price:
+                sl_wrong_side = True
+            elif dir_upper == "SHORT" and sl_price <= check_price:
+                sl_wrong_side = True
 
-        if sl_price <= 0.0 or tp_price <= 0.0 or wrong_side:
-            if anchor_price > 0.0:
+        if sl_price <= 0.0 or sl_wrong_side:
+            reason_msg = (
+                f"INVALID_STOP_LOSS: SL ({sl_price}) ungültig oder auf falscher Marktseite "
+                f"(Dir={dir_upper}, Referenz-/Einstiegskurs={check_price}) – kein stilles Verschieben des Stop-Loss erlaubt"
+            )
+            logging.error(f"NinjaTraderAdapter: Order für {clean_sym} abgewiesen. {reason_msg}")
+            return {
+                "status": "FAILED",
+                "reason": reason_msg
+            }
+
+        tp_wrong_side = False
+        if check_price > 0.0 and tp_price > 0.0:
+            if dir_upper == "LONG" and tp_price <= check_price:
+                tp_wrong_side = True
+            elif dir_upper == "SHORT" and tp_price >= check_price:
+                tp_wrong_side = True
+
+        if tp_price <= 0.0 or tp_wrong_side:
+            tp_anchor = check_price if check_price > 0.0 else anchor_price
+            if tp_anchor > 0.0:
                 if clean_sym in self.ASSET_STOP_DISTANCES:
-                    stop_dist, target_dist = self.ASSET_STOP_DISTANCES[clean_sym]
+                    _, target_dist = self.ASSET_STOP_DISTANCES[clean_sym]
                 else:
-                    # Standard-Fallback für sonstige Ticker: 1.0 % des Referenzkurses (Target: 2.0 %)
-                    stop_dist = round(anchor_price * 0.01, 2)
-                    target_dist = round(anchor_price * 0.02, 2)
+                    # Standard-Fallback für sonstige Ticker: Target 2.0 % des Referenzkurses
+                    target_dist = round(tp_anchor * 0.02, 2)
 
+                tp_decimals = 4 if clean_sym in ("6E", "M6E") else 2
                 if dir_upper == "LONG":
-                    if sl_price <= 0.0 or wrong_side:
-                        sl_price = round(anchor_price - stop_dist, 2)
-                    if tp_price <= 0.0 or wrong_side:
-                        tp_price = round(anchor_price + target_dist, 2)
+                    tp_price = round(tp_anchor + target_dist, tp_decimals)
                 else:
-                    if sl_price <= 0.0 or wrong_side:
-                        sl_price = round(anchor_price + stop_dist, 2)
-                    if tp_price <= 0.0 or wrong_side:
-                        tp_price = round(anchor_price - target_dist, 2)
+                    tp_price = round(tp_anchor - target_dist, tp_decimals)
 
                 logging.info(
-                    f"NinjaTraderAdapter: Stop-Guard ausgelöst für {clean_sym} (Ankerkurs: {anchor_price:.2f}). "
-                    f"Asset-spezifische Sicherheits-Stops gesetzt -> SL: {sl_price}, TP: {tp_price}"
+                    f"NinjaTraderAdapter: Take-Profit-Guard ausgelöst für {clean_sym} (Ankerkurs: {tp_anchor:.4f}). "
+                    f"Asset-Zielabstand gesetzt -> TP: {tp_price} (SL unverändert: {sl_price})"
                 )
 
         correlation_id = str(uuid.uuid4())
@@ -1341,44 +1353,52 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
             logging.warning(f"FTMOBrokerAdapter: Marktkurs für {resolved_sym} ist 0.0 (Wochenende/Geschlossen). Order abgebrochen.")
             return {"status": "MARKET_CLOSED", "retcode": 10018}
 
-        # Stop-Validierung (Schutz vor '10016 Invalid stops' ohne valide Volatilitäts-Stops zu überschreiben)
+        # Harte Stop-Validierung ohne stille SL-Ausweitung (Schutz vor '10016 Invalid stops' & Risiko-Drift)
         point = float(getattr(sym_info, "point", 0.00001) or 0.00001)
         stops_level = int(getattr(sym_info, "trade_stops_level", 0) or 0)
         min_broker_dist = (stops_level + 10) * point
-        fallback_dist = max(300 * point, min_broker_dist)
 
         sl_price = float(sl_price)
         tp_price = float(tp_price)
 
         invalid_sl = False
-        if dir_upper == "LONG":
-            if sl_price <= 0.0 or sl_price >= (exec_price - min_broker_dist):
+        if sl_price <= 0.0:
+            invalid_sl = True
+        elif dir_upper == "LONG":
+            if sl_price >= (exec_price - min_broker_dist):
                 invalid_sl = True
         else:
-            if sl_price <= 0.0 or sl_price <= (exec_price + min_broker_dist):
+            if sl_price <= (exec_price + min_broker_dist):
                 invalid_sl = True
 
+        if invalid_sl:
+            reason_msg = (
+                f"INVALID_STOP_LOSS: SL ({sl_price:.5f}) ungültig, bereits durchbrochen oder verletzt "
+                f"Broker-Mindestabstand (Exec={exec_price:.5f}, MinDist={min_broker_dist:.5f}) – "
+                f"kein stilles Verschieben des Stop-Loss erlaubt"
+            )
+            logging.error(f"FTMOBrokerAdapter: Order für {resolved_sym} abgewiesen. {reason_msg}")
+            return {"status": "REJECTED", "reason": reason_msg}
+
+        # TP == 0.0 bleibt für offene Trend-Runner erlaubt; nur gesetzte TPs > 0 (oder negative Werte) prüfen
         invalid_tp = False
-        if tp_price != 0.0:
+        if tp_price < 0.0:
+            invalid_tp = True
+        elif tp_price > 0.0:
             if dir_upper == "LONG":
-                if tp_price < 0.0 or tp_price <= (exec_price + min_broker_dist):
+                if tp_price <= (exec_price + min_broker_dist):
                     invalid_tp = True
             else:
-                if tp_price < 0.0 or tp_price >= (exec_price - min_broker_dist):
+                if tp_price >= (exec_price - min_broker_dist):
                     invalid_tp = True
 
-        if invalid_sl or invalid_tp:
-            if dir_upper == "LONG":
-                if invalid_sl: sl_price = exec_price - fallback_dist
-                if invalid_tp: tp_price = exec_price + (fallback_dist * 2.0)
-            else:
-                if invalid_sl: sl_price = exec_price + fallback_dist
-                if invalid_tp: tp_price = exec_price - (fallback_dist * 2.0)
-            
-            logging.info(
-                f"FTMOBrokerAdapter: Ungültige oder fehlende Stops korrigiert für {resolved_sym}. "
-                f"Dynamische Sicherheits-Stops berechnet (SL: {sl_price:.5f}, TP: {tp_price:.5f})"
+        if invalid_tp:
+            reason_msg = (
+                f"INVALID_TAKE_PROFIT: TP ({tp_price:.5f}) liegt auf falscher Marktseite oder verletzt "
+                f"Broker-Mindestabstand (Exec={exec_price:.5f}, MinDist={min_broker_dist:.5f})"
             )
+            logging.error(f"FTMOBrokerAdapter: Order für {resolved_sym} abgewiesen. {reason_msg}")
+            return {"status": "REJECTED", "reason": reason_msg}
 
         # Striktes Runden auf Broker-Vorgaben
         exec_price = round(exec_price, sym_info.digits)
@@ -1750,11 +1770,34 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
             return None
             
         latest_deal = max(valid_deals, key=lambda x: (getattr(x, "time_msc", 0), x.time, getattr(x, "ticket", 0)))
+        if ticket > 0:
+            pos_deals = valid_deals
+        else:
+            latest_pos_id = int(getattr(latest_deal, "position_id", 0) or 0)
+            if latest_pos_id > 0:
+                pos_deals = [d for d in valid_deals if int(getattr(d, "position_id", 0) or 0) == latest_pos_id]
+            else:
+                pos_deals = [latest_deal]
+
+        net_pnl = round(
+            sum(
+                float(getattr(d, "profit", 0.0) or 0.0)
+                + float(getattr(d, "swap", 0.0) or 0.0)
+                + float(getattr(d, "commission", 0.0) or 0.0)
+                for d in pos_deals
+            ),
+            2,
+        )
+        if net_pnl == 0.0:
+            net_pnl = 0.0
+
         return {
             "price": float(latest_deal.price),
             "profit": float(latest_deal.profit),
             "time": latest_deal.time,
-            "comment": str(latest_deal.comment)
+            "comment": str(latest_deal.comment),
+            "has_net_pnl": True,
+            "net_pnl": net_pnl
         }
 
     async def get_working_orders_unlocked(self, account_id: str) -> list:
@@ -2751,6 +2794,7 @@ class ExecutorDaemon:
                     
                     exit_detected = False
                     real_exit_price = 0.0
+                    deal_info = None
                     
                     if is_ftmo:
                         if ftmo_positions is None:
@@ -2810,25 +2854,51 @@ class ExecutorDaemon:
                         trade["exit_price"] = str(real_exit_price)
                         trade["current_risk_eur"] = "0.00"
                         
-                        entry_price = _parse_float_safe(trade.get("entry_price"), fallback=0.0)
-                        pos_size = _parse_float_safe(trade.get("position_size"), fallback=1.0)
-                        pt_val = _parse_float_safe(trade.get("point_value"), fallback=1.0)
-                        fx = _parse_float_safe(trade.get("fx_rate"), fallback=1.0)
-                        is_long = str(trade.get("direction", "")).strip().upper() == "LONG"
-                        
-                        eff_diff = abs(entry_price - real_exit_price)
-                        if is_ftmo:
-                            eff_diff = get_effective_forex_risk_pts(clean_sym, eff_diff, real_exit_price, fx)
-                            
-                        pnl_raw = eff_diff * pos_size * pt_val * fx
-                        is_profit = (is_long and real_exit_price > entry_price) or (not is_long and real_exit_price < entry_price)
-                        trade["pnl_eur"] = str(round(pnl_raw, 2)) if is_profit else str(round(-pnl_raw, 2))
-                        
-                        realized_pnl = f"{trade['pnl_eur']} €"
+                        raw_sync_curr = str(trade.get("currency", "")).strip()
+                        if raw_sync_curr in ("$", "USD"):
+                            curr_sym = "$"
+                        elif raw_sync_curr in ("€", "EUR"):
+                            curr_sym = "€"
+                        else:
+                            curr_sym = "€" if is_ftmo else "$"
+
+                        if is_ftmo and deal_info and deal_info.get("has_net_pnl") and deal_info.get("net_pnl") is not None:
+                            net_pnl_val = round(float(deal_info["net_pnl"]), 2)
+                            if net_pnl_val == 0.0:
+                                net_pnl_val = 0.0
+                            trade["pnl_eur"] = str(net_pnl_val)
+                        else:
+                            entry_price = _parse_float_safe(trade.get("entry_price"), fallback=0.0)
+                            pos_size = _parse_float_safe(trade.get("position_size"), fallback=1.0)
+                            pt_val = _parse_float_safe(trade.get("point_value"), fallback=1.0)
+                            fx = _parse_float_safe(trade.get("fx_rate"), fallback=1.0)
+                            is_long = str(trade.get("direction", "")).strip().upper() == "LONG"
+
+                            eff_diff = abs(entry_price - real_exit_price)
+                            if is_ftmo:
+                                eff_diff = get_effective_forex_risk_pts(clean_sym, eff_diff, real_exit_price, fx)
+
+                            pnl_raw = eff_diff * pos_size * pt_val * fx
+                            is_profit = (is_long and real_exit_price > entry_price) or (not is_long and real_exit_price < entry_price)
+                            signed_gross_pnl = pnl_raw if is_profit else -pnl_raw
+
+                            if not is_ftmo:
+                                fees_val = _parse_float_safe(trade.get("est_fees_eur"), fallback=0.0)
+                                if fees_val <= 0.0:
+                                    fees_val = round(1.10 * pos_size, 2)
+                                net_pnl_val = round(signed_gross_pnl - fees_val, 2)
+                            else:
+                                net_pnl_val = round(signed_gross_pnl, 2)
+
+                            if net_pnl_val == 0.0:
+                                net_pnl_val = 0.0
+                            trade["pnl_eur"] = str(net_pnl_val)
+
+                        realized_pnl = f"{trade['pnl_eur']} {curr_sym}"
                         modified = True
                         modified_count += 1
-                        
-                        await self.reporter.report_step_3_broker_exit(account, symbol, real_exit_price, "BROKER_SL_TP_HIT", realized_pnl)
+
+                        await self.reporter.report_step_3_broker_exit(account, symbol, real_exit_price, "BROKER_SL_TP_HIT", realized_pnl, currency_symbol=curr_sym)
                         
                 if modified:
                     tmp_path = journal_path.with_suffix(".tmp")
@@ -2917,6 +2987,7 @@ class ExecutorDaemon:
         allocated_qty = 0
         resono_status = "DENIED"
         reason = "Unbekannter Fehler"
+        approved_risk_budget = 0.0
         
         # Symbol Normalisierung
         clean_target_sym = symbol.strip().upper().split()[0].replace("=X", "").replace("=F", "")
@@ -3069,12 +3140,30 @@ class ExecutorDaemon:
                 allocated_qty = alloc.get("max_contracts", 0)
                 resono_status = alloc.get("status_code", "DENIED")
                 reason = alloc.get("ui_reason", "Flotten-Veto")
+                single_risk = _parse_float_safe(
+                    alloc.get("single_trade_risk") if alloc.get("single_trade_risk") is not None else alloc.get("risk_per_contract"),
+                    fallback=0.0
+                )
+                approved_risk_budget = (
+                    (single_risk * float(allocated_qty))
+                    if single_risk > 0.0
+                    else _parse_float_safe(alloc.get("allocated_risk_usd"), fallback=0.0)
+                )
             else:
                 res_eval = evaluate_account_risk(acc_data, signal_data)
                 is_allowed = res_eval.get("allowed", False)
                 allocated_qty = res_eval.get("max_contracts", 0)
                 resono_status = res_eval.get("status_code", "DENIED")
                 reason = res_eval.get("ui_reason", "Blockiert")
+                single_risk = _parse_float_safe(
+                    res_eval.get("single_trade_risk") if res_eval.get("single_trade_risk") is not None else res_eval.get("risk_per_contract"),
+                    fallback=0.0
+                )
+                approved_risk_budget = (
+                    (single_risk * float(allocated_qty))
+                    if single_risk > 0.0
+                    else _parse_float_safe(res_eval.get("allocated_risk_usd"), fallback=0.0)
+                )
 
         elif account_type == "eod_futures":
             if not live_state.get("live_connected") and account_size and account_size > 0:
@@ -3135,12 +3224,30 @@ class ExecutorDaemon:
                 allocated_qty = alloc.get("max_contracts", 0)
                 resono_status = alloc.get("status_code", "DENIED")
                 reason = alloc.get("ui_reason", "Flotten-Veto")
+                single_risk = _parse_float_safe(
+                    alloc.get("single_trade_risk") if alloc.get("single_trade_risk") is not None else alloc.get("risk_per_contract"),
+                    fallback=0.0
+                )
+                approved_risk_budget = (
+                    (single_risk * float(allocated_qty))
+                    if single_risk > 0.0
+                    else _parse_float_safe(alloc.get("allocated_risk_usd"), fallback=0.0)
+                )
             else:
                 res_eval = evaluate_account_risk(acc_data, signal_data)
                 is_allowed = res_eval.get("allowed", False)
                 allocated_qty = res_eval.get("max_contracts", 0)
                 resono_status = res_eval.get("status_code", "DENIED")
                 reason = res_eval.get("ui_reason", "Blockiert")
+                single_risk = _parse_float_safe(
+                    res_eval.get("single_trade_risk") if res_eval.get("single_trade_risk") is not None else res_eval.get("risk_per_contract"),
+                    fallback=0.0
+                )
+                approved_risk_budget = (
+                    (single_risk * float(allocated_qty))
+                    if single_risk > 0.0
+                    else _parse_float_safe(res_eval.get("allocated_risk_usd"), fallback=0.0)
+                )
 
         elif account_type == "ftmo":
             resolved_daily_buf = live_state.get("daily_buffer")
@@ -3163,11 +3270,68 @@ class ExecutorDaemon:
                 "max_dd_buffer": resolved_max_dd_buf,
                 "has_open_position": has_open_pos
             }
+
+            # Live-Broker-Kurs- & 5-Pip-Mindest-SL-Prüfung vor RESONO
+            dir_upper = str(direction).strip().upper()
+            c_price = float(c_price)
+            sl = float(sl)
+            if self.ftmo.connected and MT5_AVAILABLE:
+                try:
+                    async with self.ftmo._mt5_lock:
+                        resolved_sym = await self.ftmo._resolve_broker_symbol(symbol)
+                        live_tick = await asyncio.to_thread(mt5.symbol_info_tick, resolved_sym)
+                    if live_tick is not None:
+                        live_px = (
+                            float(getattr(live_tick, "ask", 0.0) or 0.0)
+                            if dir_upper == "LONG"
+                            else float(getattr(live_tick, "bid", 0.0) or 0.0)
+                        )
+                        if live_px <= 0.0:
+                            live_px = float(getattr(live_tick, "last", 0.0) or 0.0)
+                        if live_px > 0.0:
+                            c_price = live_px
+                            entry = live_px
+                except Exception as tick_err:
+                    logging.warning(f"FTMO Pre-RESONO Live-Tick Abruf für {symbol} fehlgeschlagen: {tick_err}")
+
+            if c_price <= 0.0 or sl <= 0.0:
+                breach_reason = f"Ungültiger Kurs oder Stop-Loss vor RESONO (Kurs={c_price}, SL={sl})"
+                logging.warning(f"FTMO Pre-RESONO Veto [{symbol}]: {breach_reason}")
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
+
+            if (dir_upper == "LONG" and c_price <= sl) or (dir_upper == "SHORT" and c_price >= sl):
+                breach_reason = f"Stop-Loss bereits durchbrochen (Kurs={c_price:.5f}, SL={sl:.5f}, Dir={dir_upper})"
+                logging.warning(f"FTMO Pre-RESONO Veto [{symbol}]: {breach_reason}")
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
+
+            raw_pts = abs(c_price - sl)
+            is_jpy_pair = "JPY" in str(symbol).strip().upper()
+            min_sl_pts = 0.050 if is_jpy_pair else 0.00050
+            pip_size = 0.01 if is_jpy_pair else 0.0001
+            if raw_pts + 1e-9 < min_sl_pts:
+                actual_pips = raw_pts / pip_size
+                min_sl_reason = (
+                    f"Physischer Mindest-Stop-Abstand von 5.0 Pips unterschritten "
+                    f"(Aktuell={actual_pips:.2f} Pips, Kurs={c_price:.5f}, SL={sl:.5f})"
+                )
+                logging.warning(f"FTMO Pre-RESONO Veto [{symbol}]: {min_sl_reason}")
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type)
+                return {"status": "DENIED", "resono_status": "VETO_MIN_SL_DISTANCE", "reason": min_sl_reason}
+
+            stop_distance = get_effective_forex_risk_pts(symbol, raw_pts, c_price, 1.0)
+            signal_data["current_price"] = c_price
+            signal_data["entry_price"] = entry
+            signal_data["stop_distance_points"] = stop_distance
+            signal_data["stop_loss_distance"] = stop_distance
+
             res_eval = evaluate_ftmo_risk(ftmo_acc_data, signal_data)
             is_allowed = res_eval.get("allowed", False)
             allocated_qty = res_eval.get("max_lots", 0.0)
             resono_status = res_eval.get("status_code", "DENIED")
             reason = res_eval.get("ui_reason", "Blockiert")
+            approved_risk_budget = _parse_float_safe(res_eval.get("allocated_risk_usd"), fallback=0.0)
 
         # Status für Telegram anpassen
         display_status = f"{resono_status} ({allocated_qty} Einheiten)" if is_allowed else resono_status
@@ -3176,6 +3340,17 @@ class ExecutorDaemon:
         if not is_allowed:
             logging.warning(f"Ausführung durch RESONO blockiert: {resono_status} | Grund: {reason}")
             return {"status": "DENIED", "resono_status": resono_status, "reason": reason}
+
+        # 1b. Post-Sizing-Risikowächter (harter 15%-Risikodeckel direkt vor Broker-Aufruf)
+        actual_risk = float(allocated_qty) * float(stop_distance) * float(pt_val)
+        if approved_risk_budget > 0.0 and actual_risk > (approved_risk_budget * 1.15):
+            cap_reason = (
+                f"Post-Sizing-Risikodeckel verletzt: Tatsächliches Risiko ({actual_risk:.2f}) "
+                f"übersteigt genehmigtes Budget ({approved_risk_budget:.2f}) um mehr als 15% "
+                f"(Qty={allocated_qty}, StopDist={stop_distance:.5f}, PtVal={pt_val})"
+            )
+            logging.error(f"POST-SIZING GUARD VETO [{account_type.upper()} | {symbol}]: {cap_reason}")
+            return {"status": "DENIED", "resono_status": "VETO_POST_SIZING_RISK_CAP", "reason": cap_reason}
 
         # 2. Broker-Routing
         adapter = self.active_adapters.get(account_type)
@@ -3750,12 +3925,21 @@ class ExecutorDaemon:
                             if str(username).strip() == EXECUTOR_USER:
                                 self._trigger_journal_telemetry_push()
 
+                            raw_mod_curr = str(matched_row.get("currency", "")).strip()
+                            if raw_mod_curr in ("$", "USD"):
+                                mod_curr_sym = "$"
+                            elif raw_mod_curr in ("€", "EUR"):
+                                mod_curr_sym = "€"
+                            else:
+                                mod_curr_sym = "€" if target_account_type == "ftmo" else "$"
+
                             await self.reporter.report_step_2b_trailing(
                                 account_id=target_account,
                                 symbol=clean_target_sym,
                                 old_sl=current_sl,
                                 new_sl=executed_new_sl,
-                                current_risk_eur=updated_risk_eur
+                                current_risk_eur=updated_risk_eur,
+                                currency_symbol=mod_curr_sym
                             )
 
                             signal_payload["status"] = "MODIFIED"
@@ -3792,13 +3976,14 @@ class ExecutorDaemon:
                         flat_res = await adapter.flatten_position(target_account, target_symbol, order_id=req_trade_id)
                         
                         if flat_res.get("status") in ("FILLED", "ALREADY_FLAT"):
+                            flat_curr_sym = "€" if target_account_type == "ftmo" else "$"
                             if flat_res.get("has_net_pnl") and flat_res.get("net_pnl") is not None:
                                 init_net_pnl = round(float(flat_res["net_pnl"]), 2)
                                 if init_net_pnl == 0.0:
                                     init_net_pnl = 0.0
-                                realized_pnl = f"{init_net_pnl:.2f} €"
+                                realized_pnl = f"{init_net_pnl:.2f} {flat_curr_sym}"
                             else:
-                                realized_pnl = "0.00 €"
+                                realized_pnl = f"0.00 {flat_curr_sym}"
                             exec_price = float(flat_res.get("price", 0.0) or 0.0)
                             journal_path = self._get_user_dir(username) / "trade_journal.csv"
                             with JournalLock(journal_path):
@@ -3832,12 +4017,17 @@ class ExecutorDaemon:
                                             matched_row["exit_price"] = str(exec_price)
                                             matched_row["current_risk_eur"] = "0.00"
                                             
+                                            raw_flat_curr = str(matched_row.get("currency", "")).strip()
+                                            if raw_flat_curr in ("$", "USD"):
+                                                flat_curr_sym = "$"
+                                            elif raw_flat_curr in ("€", "EUR"):
+                                                flat_curr_sym = "€"
                                             if flat_res.get("has_net_pnl") and flat_res.get("net_pnl") is not None:
                                                 net_pnl_val = round(float(flat_res["net_pnl"]), 2)
                                                 if net_pnl_val == 0.0:
                                                     net_pnl_val = 0.0
                                                 matched_row["pnl_eur"] = str(net_pnl_val)
-                                                realized_pnl = f"{net_pnl_val:.2f} €"
+                                                realized_pnl = f"{net_pnl_val:.2f} {flat_curr_sym}"
                                             else:
                                                 entry_price = _parse_float_safe(matched_row.get("entry_price"), fallback=0.0)
                                                 pos_size = _parse_float_safe(matched_row.get("position_size"), fallback=1.0)
@@ -3870,7 +4060,7 @@ class ExecutorDaemon:
                                                 pnl_raw = eff_diff * pos_size * pt_val * fx
                                                 is_profit = (is_long and exec_price > entry_price) or (not is_long and exec_price < entry_price)
                                                 matched_row["pnl_eur"] = str(round(pnl_raw, 2)) if is_profit else str(round(-pnl_raw, 2))
-                                                realized_pnl = f"{matched_row['pnl_eur']} €"
+                                                realized_pnl = f"{matched_row['pnl_eur']} {flat_curr_sym}"
                                             
                                             tmp_path = journal_path.with_suffix(".tmp")
                                             with open(tmp_path, 'w', newline='', encoding='utf-8') as f:
@@ -4192,7 +4382,7 @@ class ExecutorDaemon:
                         except Exception as e:
                             logging.error(f"Fehler bei FX-Rate Abruf für {clean_sym}: {e}")
 
-            est_fees_eur = 0.0 if "=X" in symbol else 1.0
+            est_fees_eur = 0.0 if "=X" in symbol else round(1.10 * position_size, 2)
             
             eff_diff = get_effective_forex_risk_pts(clean_sym, abs(entry_price - sl_price), entry_price, fx_rate)
             planned_risk_eur = eff_diff * position_size * point_value * fx_rate
@@ -4974,7 +5164,8 @@ class ExecutorDaemon:
 
         journal_path = self._get_user_dir() / "trade_journal.csv"
         trades_info = ""
-        total_risk = 0.0
+        total_risk_eur = 0.0
+        total_risk_usd = 0.0
         
         if journal_path.exists():
             with JournalLock(journal_path):
@@ -5055,8 +5246,19 @@ class ExecutorDaemon:
                                         current_r = (entry_price - curr_price) / risk_per_unit
                                     r_str = f"{current_r:+.2f} R"
 
-                            total_risk += r_eur
-                            trades_info += f"• <code>{sym}</code> ({dir_str}) auf <code>{acc}</code> | Qty: {qty} | Kurs: {price_str} ({r_str}) | SL: {c_sl} | Risk: {r_eur:.2f} €\n"
+                            raw_t_curr = str(t.get("currency", "")).strip()
+                            if raw_t_curr in ("$", "USD"):
+                                t_curr_sym = "$"
+                            elif raw_t_curr in ("€", "EUR"):
+                                t_curr_sym = "€"
+                            else:
+                                t_curr_sym = "€" if is_ftmo_trade else "$"
+
+                            if t_curr_sym == "$":
+                                total_risk_usd += r_eur
+                            else:
+                                total_risk_eur += r_eur
+                            trades_info += f"• <code>{sym}</code> ({dir_str}) auf <code>{acc}</code> | Qty: {qty} | Kurs: {price_str} ({r_str}) | SL: {c_sl} | Risk: {r_eur:.2f} {t_curr_sym}\n"
                 except Exception as e:
                     logging.error(f"Fehler beim Lesen des Journals für /fleet: {e}")
                     
@@ -5069,7 +5271,8 @@ class ExecutorDaemon:
             f"{ftmo_info}\n"
             f"💼 <b>OFFENE TRADES (Journal)</b>\n"
             f"{trades_info}\n"
-            f"Gesamtes Restrisiko: <b>{total_risk:.2f} €</b>"
+            f"Gesamtes Restrisiko (EUR): <b>{total_risk_eur:.2f} €</b>\n"
+            f"Gesamtes Restrisiko (USD): <b>{total_risk_usd:.2f} $</b>"
         )
         
         await self.ops_reporter.send_message(report)
@@ -5980,6 +6183,196 @@ async def run_test_battery():
     finally:
         TELEMETRY_SECRET_TOKEN = t13_old_secret
     logging.info("Test 13: Log-Secret-Masking Selbsttest erfolgreich.")
+
+    logging.info("--- STARTING TEST 14: Execution-Riegel, 5-Pip-Guard, Post-Sizing-Deckel, Netto-PnL & Währungstrennung ---")
+    import shutil
+    t14_tmp_dir = script_dir / "users" / f"_test14_tmp_{uuid.uuid4().hex[:8]}"
+    orig_t14_get_user_dir = daemon._get_user_dir
+    orig_t14_resolve_live = daemon._resolve_live_risk_state
+    orig_t14_ftmo_connected = daemon.ftmo.connected
+    orig_t14_ftmo_positions = daemon.ftmo.get_open_positions
+    orig_t14_ftmo_place = daemon.ftmo.place_bracket_order
+    orig_t14_nt8_send = daemon.nt8._send_command
+    orig_t14_nt8_positions = daemon.nt8.get_open_positions
+    orig_t14_nt8_execs = daemon.nt8.get_recent_executions
+    orig_t14_report_exit = daemon.reporter.report_step_3_broker_exit
+    orig_t14_eval_ftmo = evaluate_ftmo_risk
+
+    t14_nt8_cmds = []
+    t14_ftmo_orders = []
+    t14_resono_calls = []
+    t14_exit_reports = []
+
+    async def _mock_t14_nt8_send(cmd_dict: dict, timeout: float = 10.0, allow_reconnect: bool = True) -> dict:
+        t14_nt8_cmds.append(cmd_dict)
+        return {"status": "FAILED", "reason": "SHOULD_NOT_BE_CALLED"}
+
+    async def _mock_t14_ftmo_positions(account_id: str):
+        return []
+
+    async def _mock_t14_ftmo_place(account_id, symbol, direction, qty, entry_price, sl_price, tp_price) -> dict:
+        t14_ftmo_orders.append((account_id, symbol, direction, qty, entry_price, sl_price, tp_price))
+        return {"status": "MARKET_CLOSED", "reason": "TEST_14_MOCK"}
+
+    async def _mock_t14_resolve_live(account_type: str, account_id: str, fb_balance: float = 0.0, fb_trailing_threshold: float = 0.0) -> dict:
+        return {
+            "live_connected": True,
+            "account_size": 80000.0,
+            "current_balance": 80000.0,
+            "daily_buffer": 4000.0,
+            "max_dd_buffer": 8000.0,
+            "live_daily_pnl": 0.0
+        }
+
+    async def _mock_t14_nt8_positions(account_id: str):
+        return []
+
+    async def _mock_t14_nt8_execs(account_id: str):
+        return [{"instrument": "MNQ 12-26", "order_name": "TP", "price": 21050.0}]
+
+    async def _mock_t14_report_exit(account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, currency_symbol: str = "€"):
+        t14_exit_reports.append((account_id, symbol, exit_price, exit_reason, pnl_str, currency_symbol))
+
+    try:
+        t14_tmp_dir.mkdir(parents=True, exist_ok=True)
+        daemon._get_user_dir = lambda username=None: t14_tmp_dir
+        daemon._resolve_live_risk_state = _mock_t14_resolve_live
+        daemon.ftmo.connected = False
+        daemon.ftmo.get_open_positions = _mock_t14_ftmo_positions
+        daemon.ftmo.place_bracket_order = _mock_t14_ftmo_place
+        daemon.nt8._send_command = _mock_t14_nt8_send
+        daemon.nt8.get_open_positions = _mock_t14_nt8_positions
+        daemon.nt8.get_recent_executions = _mock_t14_nt8_execs
+        daemon.reporter.report_step_3_broker_exit = _mock_t14_report_exit
+
+        # 14.1 Verbot stiller SL-Ausweitung (NT8 LONG mit SL >= Entry -> FAILED)
+        res_t14_sl = await daemon.nt8.place_bracket_order(
+            account_id="MFFU_TEST_100K",
+            symbol="MNQ",
+            direction="LONG",
+            qty=1,
+            entry_price=21000.0,
+            sl_price=21010.0,
+            tp_price=21060.0
+        )
+        assert res_t14_sl.get("status") == "FAILED", f"Test 14.1: Erwartet FAILED bei SL >= Entry, erhalten: {res_t14_sl}"
+        assert len(t14_nt8_cmds) == 0, "Test 14.1: NT8 Gateway darf bei ungültigem SL nicht aufgerufen werden!"
+
+        # 14.2 5-Pip-Forex-Schranke vor RESONO (FTMO EURUSD mit 1.2 Pips -> DENIED vor Broker-Aufruf)
+        def _mock_t14_eval_ftmo_5pip(acc_data, sig_data):
+            t14_resono_calls.append(sig_data)
+            return {
+                "status": "ALLOWED",
+                "allowed": True,
+                "max_lots": 1.0,
+                "status_code": "ALLOWED",
+                "ui_reason": "Mock OK",
+                "allocated_risk_usd": 400.0
+            }
+
+        evaluate_ftmo_risk = _mock_t14_eval_ftmo_5pip
+        res_t14_5pip = await daemon.process_signal(
+            account_type="ftmo",
+            account_id="FTMO_TEST_14",
+            symbol="EURUSD=X",
+            direction="LONG",
+            qty=1.0,
+            entry=1.08500,
+            sl=1.08488,
+            tp=1.08800,
+            current_price=1.08500,
+            score=75,
+            setup_type="SETUP_B",
+            balance=80000.0,
+            account_size=80000.0,
+            daily_buffer=4000.0,
+            max_dd_buffer=8000.0
+        )
+        assert res_t14_5pip.get("status") == "DENIED", f"Test 14.2: Erwartet DENIED bei 1.2 Pips SL, erhalten: {res_t14_5pip}"
+        assert res_t14_5pip.get("resono_status") == "VETO_MIN_SL_DISTANCE", f"Test 14.2: Erwartet VETO_MIN_SL_DISTANCE, erhalten: {res_t14_5pip}"
+        assert len(t14_resono_calls) == 0, "Test 14.2: RESONO darf bei < 5 Pips SL nicht aufgerufen werden!"
+        assert len(t14_ftmo_orders) == 0, "Test 14.2: Broker-Adapter darf bei < 5 Pips SL nicht aufgerufen werden!"
+
+        # 14.3 Post-Sizing-Risikowächter (> 15% über genehmigtem Budget -> DENIED vor Broker-Aufruf)
+        def _mock_t14_eval_ftmo_oversize(acc_data, sig_data):
+            return {
+                "status": "ALLOWED",
+                "allowed": True,
+                "max_lots": 5.0,
+                "status_code": "ALLOWED",
+                "ui_reason": "Mock Oversize",
+                "allocated_risk_usd": 400.0
+            }
+
+        evaluate_ftmo_risk = _mock_t14_eval_ftmo_oversize
+        res_t14_cap = await daemon.process_signal(
+            account_type="ftmo",
+            account_id="FTMO_TEST_14",
+            symbol="EURUSD=X",
+            direction="LONG",
+            qty=1.0,
+            entry=1.08500,
+            sl=1.08400,
+            tp=1.08800,
+            current_price=1.08500,
+            score=75,
+            setup_type="SETUP_B",
+            balance=80000.0,
+            account_size=80000.0,
+            daily_buffer=4000.0,
+            max_dd_buffer=8000.0
+        )
+        assert res_t14_cap.get("status") == "DENIED", f"Test 14.3: Erwartet DENIED bei Risiko > 15% über Budget, erhalten: {res_t14_cap}"
+        assert res_t14_cap.get("resono_status") == "VETO_POST_SIZING_RISK_CAP", f"Test 14.3: Erwartet VETO_POST_SIZING_RISK_CAP, erhalten: {res_t14_cap}"
+        assert len(t14_ftmo_orders) == 0, "Test 14.3: Broker-Adapter darf bei Post-Sizing-Veto nicht aufgerufen werden!"
+
+        # 14.4 Netto-PnL (-1.10 $/Kontrakt) & Währungstrennung ('$' statt '€') im Broker-Sync
+        t14_seed_payload = {
+            "broker_order_id": "TEST14_EOD_55555",
+            "account_name": "MFFU 100k EOD",
+            "account_type": "eod_futures",
+            "symbol": "MNQ",
+            "direction": "LONG",
+            "execution_price": 21000.0,
+            "sl_price": 20960.0,
+            "tp_price": 21080.0,
+            "qty": 2,
+            "username": EXECUTOR_USER
+        }
+        daemon._write_to_journal(t14_seed_payload)
+
+        t14_mod_cnt = await daemon.sync_broker_exits()
+        assert t14_mod_cnt == 1, f"Test 14.4: Erwartet 1 synchronisierten Trade, erhalten: {t14_mod_cnt}"
+
+        t14_journal_path = t14_tmp_dir / "trade_journal.csv"
+        t14_row = None
+        with open(t14_journal_path, "r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                if str(row.get("id", "")).strip() == "TEST14_EOD_55555":
+                    t14_row = row
+                    break
+
+        assert t14_row is not None, "Test 14.4: Simulierter EOD-Futures-Trade nicht im Journal gefunden!"
+        assert str(t14_row.get("status", "")).strip().upper() == "CLOSED", f"Test 14.4: Erwartet CLOSED, erhalten: {t14_row.get('status')}"
+        assert abs(float(t14_row.get("est_fees_eur", 0.0)) - 2.2) < 1e-6, f"Test 14.4: Erwartet est_fees_eur=2.2, erhalten: {t14_row.get('est_fees_eur')}"
+        assert abs(float(t14_row.get("pnl_eur", 0.0)) - 197.8) < 1e-6, f"Test 14.4: Erwartet Netto-PnL 197.8 (200.0 - 2.2), erhalten: {t14_row.get('pnl_eur')}"
+        assert len(t14_exit_reports) == 1, f"Test 14.4: Erwartet 1 report_step_3_broker_exit Aufruf, erhalten: {len(t14_exit_reports)}"
+        assert "$" in t14_exit_reports[0][4] and "€" not in t14_exit_reports[0][4], f"Test 14.4: Erwartet '$' (nicht '€') in PnL-Meldung, erhalten: '{t14_exit_reports[0][4]}'"
+        assert t14_exit_reports[0][5] == "$", f"Test 14.4: Erwartet currency_symbol='$', erhalten: '{t14_exit_reports[0][5]}'"
+
+        logging.info("Test 14: Execution-Riegel, 5-Pip-Guard, Post-Sizing-Deckel, Netto-PnL & Währungstrennung erfolgreich.")
+    finally:
+        evaluate_ftmo_risk = orig_t14_eval_ftmo
+        daemon._get_user_dir = orig_t14_get_user_dir
+        daemon._resolve_live_risk_state = orig_t14_resolve_live
+        daemon.ftmo.connected = orig_t14_ftmo_connected
+        daemon.ftmo.get_open_positions = orig_t14_ftmo_positions
+        daemon.ftmo.place_bracket_order = orig_t14_ftmo_place
+        daemon.nt8._send_command = orig_t14_nt8_send
+        daemon.nt8.get_open_positions = orig_t14_nt8_positions
+        daemon.nt8.get_recent_executions = orig_t14_nt8_execs
+        daemon.reporter.report_step_3_broker_exit = orig_t14_report_exit
+        shutil.rmtree(t14_tmp_dir, ignore_errors=True)
 
     logging.info("Beende Testbatterie, räume Tasks auf...")
     daemon.kill_event.set()

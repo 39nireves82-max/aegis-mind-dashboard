@@ -295,6 +295,52 @@ def run_test_battery():
     assert res_3_3["max_lots"] == 0.77, f"3.3 Fehler: max_lots={res_3_3['max_lots']}"
     print("  [OK] 3.3 FTMO USD/JPY (Quote JPY Skalierung): Eff. Puffer=$5000.0 -> 0.77 Lots (GREEN_FULL)\n")
 
+    # Szenario 3.4: Proportionaler Hebeldeckel bei engem 2,5-Pip-Stop
+    ftmo_sig_3_4 = {"symbol": "EURUSD=X", "stop_distance_points": 0.00025, "point_value": 100000.0, "score": 75.0}
+
+    ftmo_acc_3_4_80k = {
+        "start_cap": 80000.0,
+        "current_balance": 80324.79,
+        "daily_buffer": 4000.0,
+        "max_dd_buffer": 8000.0,
+        "has_open_position": False
+    }
+    res_3_4_80k = resono.evaluate_ftmo_risk(ftmo_acc_3_4_80k, ftmo_sig_3_4)
+    assert res_3_4_80k["allowed"] is True, f"3.4a Fehler: allowed={res_3_4_80k['allowed']}"
+    assert res_3_4_80k["status_code"] == "GREEN_FULL", f"3.4a Fehler: status_code={res_3_4_80k['status_code']}"
+    assert res_3_4_80k["max_lots"] == 5.33, f"3.4a Fehler: max_lots={res_3_4_80k['max_lots']}"
+    assert "5.33 Lots" in res_3_4_80k["ui_reason"], f"3.4a Fehler: ui_reason={res_3_4_80k['ui_reason']}"
+
+    ftmo_acc_3_4_100k = {
+        "initial_balance": 100000.0,
+        "day_start_balance": 100000.0,
+        "current_balance": 100000.0,
+        "has_open_position": False
+    }
+    res_3_4_100k = resono.evaluate_ftmo_risk(ftmo_acc_3_4_100k, ftmo_sig_3_4)
+    assert res_3_4_100k["allowed"] is True, f"3.4b Fehler: allowed={res_3_4_100k['allowed']}"
+    assert res_3_4_100k["max_lots"] == 6.66, f"3.4b Fehler: max_lots={res_3_4_100k['max_lots']}"
+    assert "6.66 Lots" in res_3_4_100k["ui_reason"], f"3.4b Fehler: ui_reason={res_3_4_100k['ui_reason']}"
+
+    ftmo_acc_3_4_400k = {
+        "initial_balance": 400000.0,
+        "day_start_balance": 400000.0,
+        "current_balance": 400000.0,
+        "has_open_position": False
+    }
+    res_3_4_400k = resono.evaluate_ftmo_risk(ftmo_acc_3_4_400k, ftmo_sig_3_4)
+    assert res_3_4_400k["allowed"] is True, f"3.4c Fehler: allowed={res_3_4_400k['allowed']}"
+    assert res_3_4_400k["max_lots"] == 26.66, f"3.4c Fehler: max_lots={res_3_4_400k['max_lots']}"
+    assert "26.66 Lots" in res_3_4_400k["ui_reason"], f"3.4c Fehler: ui_reason={res_3_4_400k['ui_reason']}"
+
+    ftmo_acc_3_4_override = dict(ftmo_acc_3_4_100k, max_lots_cap=3.50)
+    res_3_4_override = resono.evaluate_ftmo_risk(ftmo_acc_3_4_override, ftmo_sig_3_4)
+    assert res_3_4_override["allowed"] is True, f"3.4d Fehler: allowed={res_3_4_override['allowed']}"
+    assert res_3_4_override["max_lots"] == 3.50, f"3.4d Fehler: max_lots={res_3_4_override['max_lots']}"
+    assert "3.50 Lots" in res_3_4_override["ui_reason"], f"3.4d Fehler: ui_reason={res_3_4_override['ui_reason']}"
+
+    print("  [OK] 3.4 Proportionaler Hebeldeckel: 80k=5.33 | 100k=6.66 | 400k=26.66 | Override=3.50 Lots\n")
+
     # =========================================================================
     # 4. TEST-BATTERIE 4: FTMO FOREX SNIPER-REHABILITATION IN DER ROTEN ZONE
     # =========================================================================
@@ -454,7 +500,7 @@ def run_test_battery():
     print("  [OK] 5.7 Plateau-Korridore (MGC/M6E: 65-75) & point_value=0.0 Schutz (INVALID_SL_DISTANCE)\n")
 
     print("============================================================")
-    print("✅ ALLE 5 RESONO TEST-BATTERIEN ERFOLGREICH BESTANDEN (24/24)")
+    print("✅ ALLE 5 RESONO TEST-BATTERIEN ERFOLGREICH BESTANDEN (25/25)")
     print("============================================================")
 
 
