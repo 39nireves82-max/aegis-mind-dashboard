@@ -442,6 +442,355 @@ def evaluate_ftmo_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, Any]
     else:
         account_size = 100000.0
     current_balance = float(account_dict.get("current_balance", account_size))
+
+    darwin_keywords = ("darwinex", "darwin")
+    darwin_check_fields = (
+        str(account_dict.get("account_type") or "").strip().lower(),
+        str(account_dict.get("broker_profile") or "").strip().lower(),
+        str(account_dict.get("exit_profile") or "").strip().lower(),
+        str(account_dict.get("name") or "").strip().lower(),
+        str(account_dict.get("account_id") or "").strip().lower(),
+    )
+    is_darwinex = any(kw in field for field in darwin_check_fields for kw in darwin_keywords)
+
+    if is_darwinex:
+        # Stufe 0 (Darwinex): Konto-Notbremse ohne Tageslimit und ohne Puffer-Halbierung
+        raw_max_dd_pct = account_dict.get("max_drawdown_pct")
+        max_drawdown_pct = float(raw_max_dd_pct) if raw_max_dd_pct is not None else 0.10
+        if max_drawdown_pct > 1.0:
+            max_drawdown_pct = max_drawdown_pct / 100.0
+        effective_threshold_usd = account_size * (1.0 - max_drawdown_pct)
+        effective_buffer = max(0.0, current_balance - effective_threshold_usd)
+
+        if max_drawdown_pct > 0.0 and current_balance <= effective_threshold_usd:
+            return {
+                'allowed': False,
+                'zone': 'RED',
+                'status_code': 'MUTED_RED_ZONE',
+                'max_lots': 0.0,
+                'daily_buffer_usd': 0.0,
+                'effective_buffer': round(effective_buffer, 2),
+                'effective_threshold_usd': round(effective_threshold_usd, 2),
+                'allocated_risk_usd': 0.0,
+                'ui_badge': '🔴 Notbremse (DD)',
+                'ui_reason': f'🚨 Darwinex Konto-Notbremse aktiv: Kontostand {current_balance:.2f} <= Schwelle {effective_threshold_usd:.2f} (Max-DD {max_drawdown_pct * 100.0:.1f}%).'
+            }
+
+        # Stufe 1 (Darwinex): Kanonische Symbol-Normalisierung & Whitelist
+        darwin_symbol_map = {
+            "EURUSD": "EURUSD", "EURUSD=X": "EURUSD",
+            "GBPUSD": "GBPUSD", "GBPUSD=X": "GBPUSD",
+            "USDJPY": "USDJPY", "USDJPY=X": "USDJPY",
+            "XAUUSD": "XAUUSD", "GC=F": "XAUUSD", "MGC": "XAUUSD",
+            "XTIUSD": "XTIUSD", "USOIL": "XTIUSD", "CL=F": "XTIUSD", "MCL": "XTIUSD",
+            "NDX": "NDX", "US100": "NDX", "NQ=F": "NDX", "MNQ": "NDX",
+            "NONE": "NONE", "NONE=X": "NONE",
+        }
+
+        def _normalize_darwin_symbol(sym_val: Any):
+            raw_s = "".join(str(sym_val if sym_val is not None else "").split()).upper()
+            if not raw_s:
+                return None, ""
+            cleaned = raw_s
+            if cleaned not in darwin_symbol_map:
+                changed = True
+                while changed and cleaned not in darwin_symbol_map:
+                    changed = False
+                    for suffix in (".PRO", ".RAW", ".P", "+"):
+                        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+                            cleaned = cleaned[:-len(suffix)]
+                            changed = True
+                            break
+                if cleaned not in darwin_symbol_map:
+                    for suffix in ("M", "C"):
+                        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+                            candidate = cleaned[:-len(suffix)]
+                            if candidate in darwin_symbol_map:
+                                cleaned = candidate
+                                break
+            return darwin_symbol_map.get(cleaned), raw_s
+
+        raw_sym_val = signal_dict.get("ticker")
+        if raw_sym_val is None or str(raw_sym_val).strip() == "":
+            raw_sym_val = signal_dict.get("symbol")
+        canonical_symbol, raw_symbol = _normalize_darwin_symbol(raw_sym_val)
+        if canonical_symbol is None:
+            return {
+                'allowed': False,
+                'zone': 'RED',
+                'status_code': 'UNAUTHORIZED_PROP_ASSET',
+                'max_lots': 0.0,
+                'daily_buffer_usd': round(effective_buffer, 2),
+                'effective_buffer': round(effective_buffer, 2),
+                'effective_threshold_usd': round(effective_threshold_usd, 2),
+                'allocated_risk_usd': 0.0,
+                'ui_badge': '🔴 Gesperrt (Asset)',
+                'ui_reason': f"Asset '{raw_symbol}' ist nicht im Darwinex Master-Kader freigegeben."
+            }
+
+        # Stufe 2 (Darwinex): Dreistufiger Belegungs- & Klumpenrisiko-Guard
+        open_canonical_symbols = set()
+        raw_open_symbols = account_dict.get("open_symbols")
+        if raw_open_symbols is not None and not isinstance(raw_open_symbols, (str, bytes, dict)):
+            try:
+                for osym in raw_open_symbols:
+                    norm_s, raw_s = _normalize_darwin_symbol(osym)
+                    if norm_s is not None:
+                        if norm_s != "NONE":
+                            open_canonical_symbols.add(norm_s)
+                    elif raw_s and raw_s != "NONE":
+                        open_canonical_symbols.add(raw_s)
+            except TypeError:
+                pass
+
+        open_positions_list = []
+        raw_open_positions = account_dict.get("open_positions")
+        if raw_open_positions is not None and not isinstance(raw_open_positions, (str, bytes, dict)):
+            try:
+                for pos in raw_open_positions:
+                    open_positions_list.append(pos)
+                    if isinstance(pos, dict):
+                        pos_sym_val = None
+                        for skey in ("symbol", "ticker", "instrument"):
+                            if pos.get(skey) is not None and str(pos.get(skey)).strip() != "":
+                                pos_sym_val = pos.get(skey)
+                                break
+                        if pos_sym_val is not None:
+                            norm_s, raw_s = _normalize_darwin_symbol(pos_sym_val)
+                            if norm_s is not None:
+                                if norm_s != "NONE":
+                                    open_canonical_symbols.add(norm_s)
+                            elif raw_s and raw_s != "NONE":
+                                open_canonical_symbols.add(raw_s)
+            except TypeError:
+                pass
+
+        # Stufe 2A: Same-Symbol-Sperre (VETO_DUPLICATE_SYMBOL)
+        if canonical_symbol != "NONE" and canonical_symbol in open_canonical_symbols:
+            return {
+                'allowed': False,
+                'zone': 'RED',
+                'status_code': 'VETO_DUPLICATE_SYMBOL',
+                'max_lots': 0.0,
+                'daily_buffer_usd': round(effective_buffer, 2),
+                'effective_buffer': round(effective_buffer, 2),
+                'effective_threshold_usd': round(effective_threshold_usd, 2),
+                'allocated_risk_usd': 0.0,
+                'ui_badge': '🔴 Gesperrt (Duplikat)',
+                'ui_reason': f"Asset '{canonical_symbol}' bereits offen: Maximal 1 Position pro Asset erlaubt."
+            }
+
+        # Stufe 2B: Globaler Portfolio-Deckel (VETO_OCCUPIED)
+        raw_max_open = account_dict.get("max_open_positions")
+        max_open_positions = max(1, int(raw_max_open)) if raw_max_open is not None else 3
+        raw_open_count = account_dict.get("open_positions_count")
+        explicit_open_count = max(0, int(raw_open_count)) if raw_open_count is not None else 0
+        has_open_fallback = 1 if bool(account_dict.get("has_open_position", False)) else 0
+        open_count = max(len(open_positions_list), len(open_canonical_symbols), explicit_open_count, has_open_fallback)
+        if open_count >= max_open_positions:
+            return {
+                'allowed': False,
+                'zone': 'RED',
+                'status_code': 'VETO_OCCUPIED',
+                'max_lots': 0.0,
+                'daily_buffer_usd': round(effective_buffer, 2),
+                'effective_buffer': round(effective_buffer, 2),
+                'effective_threshold_usd': round(effective_threshold_usd, 2),
+                'allocated_risk_usd': 0.0,
+                'ui_badge': '🔴 Gesperrt (Limit)',
+                'ui_reason': f'Konto belegt: Positionslimit erreicht ({open_count}/{max_open_positions} offene Positionen).'
+            }
+
+        # Stufe 2C: Richtungsgebundener USD-Cluster-Deckel (VETO_USD_CLUSTER)
+        raw_max_usd_cluster = account_dict.get("max_usd_cluster")
+        max_usd_cluster = max(1, int(raw_max_usd_cluster)) if raw_max_usd_cluster is not None else 2
+
+        def _normalize_darwin_direction(entry: Dict[str, Any], allow_mt5_type: bool = False):
+            raw_dir = entry.get("direction")
+            if raw_dir is not None and str(raw_dir).strip() != "":
+                d_str = str(raw_dir).strip().upper()
+                if d_str in ("LONG", "BUY"):
+                    return "LONG"
+                if d_str in ("SHORT", "SELL"):
+                    return "SHORT"
+                return None
+            if allow_mt5_type:
+                raw_type = entry.get("type")
+                if raw_type is not None and not isinstance(raw_type, bool):
+                    try:
+                        t_int = int(raw_type)
+                        if t_int == 0:
+                            return "LONG"
+                        if t_int == 1:
+                            return "SHORT"
+                    except (ValueError, TypeError):
+                        pass
+            return None
+
+        darwin_usd_buckets = {
+            ("EURUSD", "LONG"): "ANTI_USD",
+            ("GBPUSD", "LONG"): "ANTI_USD",
+            ("XAUUSD", "LONG"): "ANTI_USD",
+            ("USDJPY", "SHORT"): "ANTI_USD",
+            ("EURUSD", "SHORT"): "PRO_USD",
+            ("GBPUSD", "SHORT"): "PRO_USD",
+            ("XAUUSD", "SHORT"): "PRO_USD",
+            ("USDJPY", "LONG"): "PRO_USD",
+        }
+        signal_direction = _normalize_darwin_direction(signal_dict, allow_mt5_type=False)
+        signal_bucket = darwin_usd_buckets.get((canonical_symbol, signal_direction))
+        if signal_bucket in ("ANTI_USD", "PRO_USD"):
+            usd_cluster_count = 0
+            for pos in open_positions_list:
+                if not isinstance(pos, dict):
+                    continue
+                pos_sym_val = None
+                for skey in ("symbol", "ticker", "instrument"):
+                    if pos.get(skey) is not None and str(pos.get(skey)).strip() != "":
+                        pos_sym_val = pos.get(skey)
+                        break
+                if pos_sym_val is None:
+                    continue
+                pos_canonical, _ = _normalize_darwin_symbol(pos_sym_val)
+                pos_dir = _normalize_darwin_direction(pos, allow_mt5_type=True)
+                if darwin_usd_buckets.get((pos_canonical, pos_dir)) == signal_bucket:
+                    usd_cluster_count += 1
+            if usd_cluster_count >= max_usd_cluster:
+                return {
+                    'allowed': False,
+                    'zone': 'RED',
+                    'status_code': 'VETO_USD_CLUSTER',
+                    'max_lots': 0.0,
+                    'daily_buffer_usd': round(effective_buffer, 2),
+                    'effective_buffer': round(effective_buffer, 2),
+                    'effective_threshold_usd': round(effective_threshold_usd, 2),
+                    'allocated_risk_usd': 0.0,
+                    'ui_badge': '🔴 Gesperrt (USD-Cluster)',
+                    'ui_reason': f'USD-Klumpenrisiko-Sperre ({signal_bucket}): Bereits {usd_cluster_count}/{max_usd_cluster} korrelierte Positionen aktiv.'
+                }
+
+        # Stufe 3 (Darwinex): Stop-Abstand-Auflösung (ohne FTMO-"/10000"-Division)
+        raw_stop_dist = signal_dict.get("stop_distance_points")
+        if raw_stop_dist is None:
+            raw_stop_dist = signal_dict.get("stop_loss_distance")
+        if raw_stop_dist is not None:
+            stop_distance = float(raw_stop_dist)
+        elif signal_dict.get("sl_pips") is not None:
+            sl_pips_val = float(signal_dict.get("sl_pips"))
+            if "JPY" in canonical_symbol:
+                stop_distance = sl_pips_val * 0.01
+            elif canonical_symbol in ("EURUSD", "GBPUSD"):
+                stop_distance = sl_pips_val * 0.0001
+            else:
+                stop_distance = sl_pips_val
+        else:
+            stop_distance = 0.0
+
+        if stop_distance <= 0.0:
+            return {
+                'allowed': False,
+                'zone': 'RED',
+                'status_code': 'INVALID_SL_DISTANCE',
+                'max_lots': 0.0,
+                'daily_buffer_usd': round(effective_buffer, 2),
+                'effective_buffer': round(effective_buffer, 2),
+                'effective_threshold_usd': round(effective_threshold_usd, 2),
+                'allocated_risk_usd': 0.0,
+                'ui_badge': '🔴 Fehler (SL)',
+                'ui_reason': 'Stop-Distance ungültig (<= 0).'
+            }
+
+        # Stufe 4 (Darwinex): Konstantes Fix-Risiko-Sizing & Live-MT5-Kontraktwerte
+        raw_fixed_risk = account_dict.get("fixed_risk_pct")
+        fixed_risk_pct = float(raw_fixed_risk) if raw_fixed_risk is not None else 0.005
+        if fixed_risk_pct > 0.05:
+            fixed_risk_pct = fixed_risk_pct / 100.0
+        allocated_risk_usd = account_size * fixed_risk_pct
+
+        raw_fx_rate = signal_dict.get("fx_rate")
+        fx_rate = float(raw_fx_rate) if raw_fx_rate is not None and float(raw_fx_rate) > 0.0 else 1.0
+
+        raw_tick_val = signal_dict.get("trade_tick_value")
+        raw_tick_size = signal_dict.get("trade_tick_size")
+        tick_val = float(raw_tick_val) if raw_tick_val is not None else 0.0
+        tick_size = float(raw_tick_size) if raw_tick_size is not None else 0.0
+
+        if tick_val > 0.0 and tick_size > 0.0:
+            risk_per_lot = (stop_distance / tick_size) * tick_val * fx_rate
+        else:
+            darwin_point_values = {
+                "EURUSD": 100000.0,
+                "GBPUSD": 100000.0,
+                "USDJPY": 100000.0,
+                "XAUUSD": 100.0,
+                "XTIUSD": 100.0,
+                "NDX": 1.0,
+            }
+            raw_pv = signal_dict.get("point_value")
+            point_value = float(raw_pv) if raw_pv is not None else darwin_point_values.get(canonical_symbol, 0.0)
+            if point_value <= 0.0:
+                return {
+                    'allowed': False,
+                    'zone': 'RED',
+                    'status_code': 'INVALID_SL_DISTANCE',
+                    'max_lots': 0.0,
+                    'daily_buffer_usd': round(effective_buffer, 2),
+                    'effective_buffer': round(effective_buffer, 2),
+                    'effective_threshold_usd': round(effective_threshold_usd, 2),
+                    'allocated_risk_usd': 0.0,
+                    'ui_badge': '🔴 Fehler (SL/PV)',
+                    'ui_reason': 'Stop-Distance oder Point-Value ungültig (<= 0).'
+                }
+            risk_per_lot = stop_distance * point_value * fx_rate
+
+        raw_vol_min = signal_dict.get("volume_min")
+        volume_min = float(raw_vol_min) if raw_vol_min is not None and float(raw_vol_min) > 0.0 else 0.01
+        raw_vol_step = signal_dict.get("volume_step")
+        volume_step = float(raw_vol_step) if raw_vol_step is not None and float(raw_vol_step) > 0.0 else 0.01
+
+        raw_volume = (allocated_risk_usd / risk_per_lot) if risk_per_lot > 0.0 else 0.0
+        raw_lots = round(math.floor((raw_volume / volume_step) + 1e-9) * volume_step, 8) if raw_volume > 0.0 else 0.0
+
+        raw_max_lots_cap = account_dict.get("max_lots_cap")
+        if raw_max_lots_cap is not None and float(raw_max_lots_cap) > 0.0:
+            unaligned_cap = float(raw_max_lots_cap)
+        else:
+            unaligned_cap = account_size / 15000.0
+        max_lots_cap = max(volume_min, round(math.floor((unaligned_cap / volume_step) + 1e-9) * volume_step, 8))
+
+        if raw_lots < volume_min:
+            return {
+                'allowed': False,
+                'zone': 'RED',
+                'status_code': 'SL_TOO_WIDE',
+                'max_lots': 0.0,
+                'daily_buffer_usd': round(effective_buffer, 2),
+                'effective_buffer': round(effective_buffer, 2),
+                'effective_threshold_usd': round(effective_threshold_usd, 2),
+                'allocated_risk_usd': round(allocated_risk_usd, 2),
+                'ui_badge': '🔴 Gesperrt (SL)',
+                'ui_reason': f'Stop-Loss zu weit für Mindestvolumen ({volume_min:.2f} Lots | Fix-Risiko: {allocated_risk_usd:.2f} USD).'
+            }
+
+        ui_reason = f'Darwinex Fix-Risiko ({fixed_risk_pct * 100.0:.2f}% = {allocated_risk_usd:.2f} USD | {canonical_symbol} | Puffer: {effective_buffer:.2f} USD).'
+        if raw_lots > max_lots_cap:
+            max_lots = max_lots_cap
+            ui_reason += f' [Gedrosselt durch proportionalen Hebeldeckel: max. {max_lots_cap:.2f} Lots]'
+        else:
+            max_lots = raw_lots
+
+        return {
+            'allowed': True,
+            'zone': 'GREEN',
+            'status_code': 'GREEN_FULL',
+            'max_lots': max_lots,
+            'daily_buffer_usd': round(effective_buffer, 2),
+            'effective_buffer': round(effective_buffer, 2),
+            'effective_threshold_usd': round(effective_threshold_usd, 2),
+            'allocated_risk_usd': round(allocated_risk_usd, 2),
+            'ui_badge': f'🟢 Freigegeben ({max_lots:.2f} Lots)',
+            'ui_reason': ui_reason
+        }
     
     raw_symbol = str(signal_dict.get("ticker", signal_dict.get("symbol", "EURUSD"))).strip().upper()
     if not raw_symbol.endswith("=X") and raw_symbol != "NONE":
@@ -778,3 +1127,80 @@ if __name__ == "__main__":
     assert res_2_open['allowed'] is False and res_2_open['status_code'] == 'VETO_OCCUPIED'
     assert res_mes['allowed'] is False and res_mes['status_code'] == 'UNAUTHORIZED_PROP_ASSET'
     print("[PASS] EOD-5: Belegungs-Deckel (max. 2 Futures, max. 1 pro Asset) & Whitelist (MES -> UNAUTHORIZED_PROP_ASSET)\n")
+    print("=== DARWINEX PRÜFUNG (D-SCORE FIX-RISIKO & KLUMPENRISIKO-GUARD) ===\n")
+
+    # D1: Konstantes Fix-Risiko für D-Score (100k Balance vs. 95.5k Drawdown -> identisch 500.0 USD & 2.5 Lots)
+    dwx_acc_100k = {
+        'account_id': 'DARWINEX_100K', 'account_type': 'darwinex',
+        'account_size': 100000.0, 'current_balance': 100000.0,
+        'fixed_risk_pct': 0.005, 'max_drawdown_pct': 0.10
+    }
+    dwx_acc_dd = dict(dwx_acc_100k, current_balance=95500.0)
+    dwx_sig_eu = {'symbol': 'EURUSD', 'stop_distance_points': 0.0020, 'direction': 'LONG'}
+    res_d1_fresh = evaluate_ftmo_risk(dwx_acc_100k, dwx_sig_eu)
+    res_d1_dd = evaluate_ftmo_risk(dwx_acc_dd, dwx_sig_eu)
+    assert res_d1_fresh['allowed'] is True and res_d1_fresh['status_code'] == 'GREEN_FULL'
+    assert res_d1_fresh['allocated_risk_usd'] == 500.0 and res_d1_fresh['max_lots'] == 2.5
+    assert res_d1_dd['allowed'] is True and res_d1_dd['status_code'] == 'GREEN_FULL'
+    assert res_d1_dd['allocated_risk_usd'] == 500.0 and res_d1_dd['max_lots'] == 2.5
+
+    # D2: CFD-Sizing über Live-Tickwerte & Schutz vor der "/10000"-Falle (XAUUSD & NDX)
+    res_d2_xau = evaluate_ftmo_risk(
+        dwx_acc_100k,
+        {'symbol': 'XAUUSD', 'stop_distance_points': 12.5, 'trade_tick_size': 0.01, 'trade_tick_value': 1.0, 'direction': 'LONG'}
+    )
+    assert res_d2_xau['allowed'] is True and res_d2_xau['max_lots'] == 0.4
+
+    res_d2_ndx_capped = evaluate_ftmo_risk(
+        dwx_acc_100k,
+        {'symbol': 'NDX', 'stop_distance_points': 50.0, 'trade_tick_size': 0.01, 'trade_tick_value': 0.01, 'volume_step': 0.1, 'direction': 'LONG'}
+    )
+    assert res_d2_ndx_capped['allowed'] is True and res_d2_ndx_capped['max_lots'] == 6.6
+    res_d2_ndx_uncapped = evaluate_ftmo_risk(
+        dict(dwx_acc_100k, max_lots_cap=20.0),
+        {'symbol': 'NDX', 'stop_distance_points': 50.0, 'trade_tick_size': 0.01, 'trade_tick_value': 0.01, 'volume_step': 0.1, 'direction': 'LONG'}
+    )
+    assert res_d2_ndx_uncapped['allowed'] is True and res_d2_ndx_uncapped['max_lots'] == 10.0
+
+    # D3: Same-Symbol-Sperre & Globaler 3-Positions-Deckel
+    dwx_acc_2open = dict(dwx_acc_100k, open_positions=[
+        {'symbol': 'EURUSD', 'direction': 'LONG'},
+        {'symbol': 'XTIUSD', 'direction': 'LONG'},
+    ])
+    res_d3_dup = evaluate_ftmo_risk(dwx_acc_2open, {'symbol': 'EURUSD', 'stop_distance_points': 0.0020, 'direction': 'LONG'})
+    res_d3_ok = evaluate_ftmo_risk(dwx_acc_2open, {'symbol': 'NDX', 'stop_distance_points': 50.0, 'direction': 'LONG'})
+    assert res_d3_dup['allowed'] is False and res_d3_dup['status_code'] == 'VETO_DUPLICATE_SYMBOL'
+    assert res_d3_ok['allowed'] is True
+
+    dwx_acc_3open = dict(dwx_acc_100k, open_positions=[
+        {'symbol': 'EURUSD', 'direction': 'LONG'},
+        {'symbol': 'XTIUSD', 'direction': 'LONG'},
+        {'symbol': 'NDX', 'direction': 'LONG'},
+    ])
+    res_d3_full = evaluate_ftmo_risk(dwx_acc_3open, {'symbol': 'GBPUSD', 'stop_distance_points': 0.0020, 'direction': 'LONG'})
+    assert res_d3_full['allowed'] is False and res_d3_full['status_code'] == 'VETO_OCCUPIED'
+
+    # D4: Richtungsgebundener USD-Cluster-Deckel (2x ANTI_USD offen: EURUSD LONG + XAUUSD LONG)
+    dwx_acc_anti_usd = dict(dwx_acc_100k, open_positions=[
+        {'symbol': 'EURUSD', 'direction': 'LONG'},
+        {'symbol': 'XAUUSD', 'direction': 'LONG'},
+    ])
+    res_d4_gbp_long = evaluate_ftmo_risk(dwx_acc_anti_usd, {'symbol': 'GBPUSD', 'stop_distance_points': 0.0020, 'direction': 'LONG'})
+    res_d4_jpy_short = evaluate_ftmo_risk(dwx_acc_anti_usd, {'symbol': 'USDJPY', 'stop_distance_points': 0.50, 'direction': 'SHORT'})
+    assert res_d4_gbp_long['allowed'] is False and res_d4_gbp_long['status_code'] == 'VETO_USD_CLUSTER'
+    assert res_d4_jpy_short['allowed'] is False and res_d4_jpy_short['status_code'] == 'VETO_USD_CLUSTER'
+
+    res_d4_pro_usd_gbp = evaluate_ftmo_risk(dwx_acc_anti_usd, {'symbol': 'GBPUSD', 'stop_distance_points': 0.0020, 'direction': 'SHORT'})
+    res_d4_pro_usd_eu_dup = evaluate_ftmo_risk(dwx_acc_anti_usd, {'symbol': 'EURUSD', 'stop_distance_points': 0.0020, 'direction': 'SHORT'})
+    res_d4_xti_ok = evaluate_ftmo_risk(dwx_acc_anti_usd, {'symbol': 'XTIUSD', 'stop_distance_points': 2.0, 'direction': 'LONG'})
+    assert res_d4_pro_usd_gbp['allowed'] is True
+    assert res_d4_pro_usd_eu_dup['allowed'] is False and res_d4_pro_usd_eu_dup['status_code'] == 'VETO_DUPLICATE_SYMBOL'
+    assert res_d4_xti_ok['allowed'] is True
+
+    # D5: Konto-Notbremse bei -10% Gesamt-Drawdown & Whitelist
+    dwx_acc_ko = dict(dwx_acc_100k, current_balance=90000.0, max_drawdown_pct=0.10)
+    res_d5_ko = evaluate_ftmo_risk(dwx_acc_ko, {'symbol': 'EURUSD', 'stop_distance_points': 0.0020, 'direction': 'LONG'})
+    res_d5_btc = evaluate_ftmo_risk(dwx_acc_100k, {'symbol': 'BTC-USD', 'stop_distance_points': 500.0, 'direction': 'LONG'})
+    assert res_d5_ko['allowed'] is False and res_d5_ko['status_code'] == 'MUTED_RED_ZONE'
+    assert res_d5_btc['allowed'] is False and res_d5_btc['status_code'] == 'UNAUTHORIZED_PROP_ASSET'
+    print("[PASS] Darwinex D1-D5: Fix-Risiko (2.5 Lots), Live-Ticks (XAU 0.4 / NDX 6.6|10.0), Same-Symbol/3er-Deckel, USD-Cluster & -10%-Notbremse/Whitelist\n")

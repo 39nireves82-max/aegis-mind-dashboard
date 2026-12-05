@@ -499,8 +499,114 @@ def run_test_battery():
     assert res_5_7_pv0["allowed"] is False and res_5_7_pv0["status_code"] == "INVALID_SL_DISTANCE", f"5.7 PV=0: {res_5_7_pv0}"
     print("  [OK] 5.7 Plateau-Korridore (MGC/M6E: 65-75) & point_value=0.0 Schutz (INVALID_SL_DISTANCE)\n")
 
+    # =========================================================================
+    # 6. TEST-BATTERIE 6: DARWINEX (D-SCORE FIX-RISIKO, CFD-TICKWERTE & KLUMPENRISIKO-GUARD)
+    # =========================================================================
+    print("--- [BATTERIE 6] DARWINEX (D-SCORE FIX-RISIKO, CFD-TICKWERTE & KLUMPENRISIKO-GUARD) ---")
+
+    # Szenario 6.1: Konstantes Fix-Risiko für den D-Score (ohne Puffer-Halbierung)
+    dwx_6_1_fresh = {
+        "account_id": "DARWIN_100K",
+        "account_type": "darwinex",
+        "account_size": 100000.0,
+        "current_balance": 100000.0,
+        "fixed_risk_pct": 0.005,
+    }
+    dwx_6_1_dd = dict(dwx_6_1_fresh, current_balance=95500.0)
+    dwx_sig_6_1 = {"symbol": "EURUSD=X", "stop_distance_points": 0.0020, "point_value": 100000.0}
+    res_6_1a = resono.evaluate_ftmo_risk(dwx_6_1_fresh, dwx_sig_6_1)
+    res_6_1b = resono.evaluate_ftmo_risk(dwx_6_1_dd, dwx_sig_6_1)
+    assert res_6_1a["allowed"] is True and res_6_1a["zone"] == "GREEN", f"6.1a Fehler: {res_6_1a}"
+    assert res_6_1a["status_code"] == "GREEN_FULL" and res_6_1a["allocated_risk_usd"] == 500.0 and res_6_1a["max_lots"] == 2.5, f"6.1a Fehler: {res_6_1a}"
+    assert res_6_1b["allowed"] is True and res_6_1b["zone"] == "GREEN", f"6.1b Fehler: {res_6_1b}"
+    assert res_6_1b["status_code"] == "GREEN_FULL" and res_6_1b["allocated_risk_usd"] == 500.0 and res_6_1b["max_lots"] == 2.5, f"6.1b Fehler: {res_6_1b}"
+    print(f"  [OK] 6.1 Fix-Risiko (D-Score konstant): 100k={res_6_1a['max_lots']} Lots & 95.5k={res_6_1b['max_lots']} Lots (Budget=${res_6_1a['allocated_risk_usd']:.1f}, GREEN_FULL)")
+
+    # Szenario 6.2: CFD-Sizing über Live-Tickwerte (ohne "/10000"-Falle) & Schrittweiten-Deckel
+    res_6_2_xau = resono.evaluate_ftmo_risk(
+        dwx_6_1_fresh,
+        {
+            "symbol": "XAUUSD",
+            "stop_distance_points": 12.5,
+            "trade_tick_size": 0.01,
+            "trade_tick_value": 1.0,
+            "volume_min": 0.01,
+            "volume_step": 0.01,
+        },
+    )
+    assert res_6_2_xau["allowed"] is True and res_6_2_xau["status_code"] == "GREEN_FULL" and res_6_2_xau["max_lots"] == 0.4, f"6.2 XAU Fehler: {res_6_2_xau}"
+
+    res_6_2_ndx = resono.evaluate_ftmo_risk(
+        dwx_6_1_fresh,
+        {
+            "symbol": "NDX",
+            "stop_distance_points": 50.0,
+            "trade_tick_size": 0.01,
+            "trade_tick_value": 0.01,
+            "volume_min": 0.1,
+            "volume_step": 0.1,
+        },
+    )
+    assert res_6_2_ndx["allowed"] is True and res_6_2_ndx["status_code"] == "GREEN_FULL" and res_6_2_ndx["max_lots"] == 6.6, f"6.2 NDX Fehler: {res_6_2_ndx}"
+    print(f"  [OK] 6.2 CFD-Live-Tickwerte & volume_step-Deckel: XAUUSD={res_6_2_xau['max_lots']} Lots (keine /10000-Falle) | NDX={res_6_2_ndx['max_lots']} Lots (step=0.1)")
+
+    # Szenario 6.3: Same-Symbol-Sperre & Globaler 3-Positions-Deckel
+    dwx_6_3_two = dict(
+        dwx_6_1_fresh,
+        open_positions=[
+            {"symbol": "EURUSD.pro", "direction": "LONG"},
+            {"symbol": "XTIUSD", "direction": "LONG"},
+        ],
+    )
+    res_6_3_dup = resono.evaluate_ftmo_risk(dwx_6_3_two, {"symbol": "EURUSD=X", "direction": "LONG", "stop_distance_points": 0.0020})
+    res_6_3_ndx = resono.evaluate_ftmo_risk(dwx_6_3_two, {"symbol": "NDX", "direction": "LONG", "stop_distance_points": 50.0, "point_value": 1.0})
+    assert res_6_3_dup["allowed"] is False and res_6_3_dup["status_code"] == "VETO_DUPLICATE_SYMBOL" and res_6_3_dup["max_lots"] == 0.0, f"6.3 Dup Fehler: {res_6_3_dup}"
+    assert res_6_3_ndx["allowed"] is True and res_6_3_ndx["status_code"] == "GREEN_FULL", f"6.3 NDX Fehler: {res_6_3_ndx}"
+
+    dwx_6_3_three = dict(
+        dwx_6_1_fresh,
+        open_positions=[
+            {"symbol": "EURUSD", "direction": "LONG"},
+            {"symbol": "XTIUSD", "direction": "LONG"},
+            {"symbol": "NDX", "direction": "LONG"},
+        ],
+    )
+    res_6_3_full = resono.evaluate_ftmo_risk(dwx_6_3_three, {"symbol": "GBPUSD=X", "direction": "LONG", "stop_distance_points": 0.0020})
+    assert res_6_3_full["allowed"] is False and res_6_3_full["status_code"] == "VETO_OCCUPIED" and res_6_3_full["max_lots"] == 0.0, f"6.3 Full Fehler: {res_6_3_full}"
+    print("  [OK] 6.3 Same-Symbol-Sperre (EURUSD.pro -> VETO_DUPLICATE_SYMBOL) & 3-Positions-Deckel (NDX frei, 4. Trade -> VETO_OCCUPIED)")
+
+    # Szenario 6.4: Richtungsgebundener USD-Cluster-Deckel & Vorrang der Same-Symbol-Sperre
+    dwx_6_4_anti = dict(
+        dwx_6_1_fresh,
+        open_positions=[
+            {"symbol": "EURUSD", "direction": "LONG"},
+            {"symbol": "XAUUSD", "direction": "LONG"},
+        ],
+    )
+    res_6_4_gbp_l = resono.evaluate_ftmo_risk(dwx_6_4_anti, {"symbol": "GBPUSD=X", "direction": "LONG", "stop_distance_points": 0.0020})
+    res_6_4_jpy_s = resono.evaluate_ftmo_risk(dwx_6_4_anti, {"symbol": "USDJPY=X", "direction": "SHORT", "stop_distance_points": 0.20, "point_value": 1000.0})
+    assert res_6_4_gbp_l["allowed"] is False and res_6_4_gbp_l["status_code"] == "VETO_USD_CLUSTER" and res_6_4_gbp_l["max_lots"] == 0.0, f"6.4 GBP LONG Fehler: {res_6_4_gbp_l}"
+    assert res_6_4_jpy_s["allowed"] is False and res_6_4_jpy_s["status_code"] == "VETO_USD_CLUSTER" and res_6_4_jpy_s["max_lots"] == 0.0, f"6.4 JPY SHORT Fehler: {res_6_4_jpy_s}"
+
+    res_6_4_gbp_s = resono.evaluate_ftmo_risk(dwx_6_4_anti, {"symbol": "GBPUSD=X", "direction": "SHORT", "stop_distance_points": 0.0020, "point_value": 100000.0})
+    res_6_4_xti_l = resono.evaluate_ftmo_risk(dwx_6_4_anti, {"symbol": "XTIUSD", "direction": "LONG", "stop_distance_points": 1.00, "point_value": 100.0})
+    assert res_6_4_gbp_s["allowed"] is True and res_6_4_gbp_s["status_code"] == "GREEN_FULL", f"6.4 GBP SHORT Fehler: {res_6_4_gbp_s}"
+    assert res_6_4_xti_l["allowed"] is True and res_6_4_xti_l["status_code"] == "GREEN_FULL", f"6.4 XTI LONG Fehler: {res_6_4_xti_l}"
+
+    res_6_4_eur_s = resono.evaluate_ftmo_risk(dwx_6_4_anti, {"symbol": "EURUSD=X", "direction": "SHORT", "stop_distance_points": 0.0020, "point_value": 100000.0})
+    assert res_6_4_eur_s["allowed"] is False and res_6_4_eur_s["status_code"] == "VETO_DUPLICATE_SYMBOL" and res_6_4_eur_s["max_lots"] == 0.0, f"6.4 EUR SHORT Fehler: {res_6_4_eur_s}"
+    print("  [OK] 6.4 USD-Cluster-Deckel (ANTI_USD -> VETO_USD_CLUSTER | PRO_USD GBPUSD & XTIUSD frei | EURUSD SHORT -> VETO_DUPLICATE_SYMBOL)")
+
+    # Szenario 6.5: Konto-Notbremse (-10 Prozent Gesamt-Drawdown) & Asset-Whitelist
+    dwx_6_5_ko = dict(dwx_6_1_fresh, current_balance=90000.0, max_drawdown_pct=0.10)
+    res_6_5_ko = resono.evaluate_ftmo_risk(dwx_6_5_ko, {"symbol": "EURUSD=X", "stop_distance_points": 0.0020})
+    res_6_5_btc = resono.evaluate_ftmo_risk(dwx_6_1_fresh, {"symbol": "BTC-USD", "stop_distance_points": 500.0})
+    assert res_6_5_ko["allowed"] is False and res_6_5_ko["zone"] == "RED" and res_6_5_ko["status_code"] == "MUTED_RED_ZONE" and res_6_5_ko["max_lots"] == 0.0, f"6.5 KO Fehler: {res_6_5_ko}"
+    assert res_6_5_btc["allowed"] is False and res_6_5_btc["zone"] == "RED" and res_6_5_btc["status_code"] == "UNAUTHORIZED_PROP_ASSET" and res_6_5_btc["max_lots"] == 0.0, f"6.5 BTC Fehler: {res_6_5_btc}"
+    print("  [OK] 6.5 Konto-Notbremse (-10% DD -> MUTED_RED_ZONE) & Whitelist (BTC-USD -> UNAUTHORIZED_PROP_ASSET)\n")
+
     print("============================================================")
-    print("✅ ALLE 5 RESONO TEST-BATTERIEN ERFOLGREICH BESTANDEN (25/25)")
+    print("✅ ALLE 6 RESONO TEST-BATTERIEN ERFOLGREICH BESTANDEN (30/30)")
     print("============================================================")
 
 
