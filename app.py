@@ -9645,9 +9645,12 @@ with tab_fleet:
     # 4. RESONO-Puffer-Parität, Freeze-Status & Flotten-Kennzahlen
     total_fleet_buffer_eur = 0.0
     daily_pnl_ftmo_eur = 0.0
+    daily_pnl_darwinex_eur = 0.0
     daily_pnl_apex_usd = 0.0
     realized_pnl_ftmo_eur = 0.0
     unrealized_pnl_ftmo_eur = 0.0
+    realized_pnl_darwinex_eur = 0.0
+    unrealized_pnl_darwinex_eur = 0.0
     realized_pnl_futures_usd = 0.0
     unrealized_pnl_futures_usd = 0.0
     usd_cluster_open_count = 0
@@ -9743,14 +9746,15 @@ with tab_fleet:
                 realized_pnl_futures_usd += fa["realized_daily_pnl"]
                 unrealized_pnl_futures_usd += fa["unrealized_pnl"]
             elif fa["class"] == "ftmo":
-                daily_pnl_ftmo_eur += fa["daily_pnl"]
-                realized_pnl_ftmo_eur += fa["realized_daily_pnl"]
-                unrealized_pnl_ftmo_eur += fa["unrealized_pnl"]
+                ftmo_fx = fx_usd_eur if fa["currency"] == "USD" else 1.0
+                daily_pnl_ftmo_eur += fa["daily_pnl"] * ftmo_fx
+                realized_pnl_ftmo_eur += fa["realized_daily_pnl"] * ftmo_fx
+                unrealized_pnl_ftmo_eur += fa["unrealized_pnl"] * ftmo_fx
             elif fa["class"] == "darwinex":
                 dwx_fx = fx_usd_eur if fa["currency"] == "USD" else 1.0
-                daily_pnl_ftmo_eur += fa["daily_pnl"] * dwx_fx
-                realized_pnl_ftmo_eur += fa["realized_daily_pnl"] * dwx_fx
-                unrealized_pnl_ftmo_eur += fa["unrealized_pnl"] * dwx_fx
+                daily_pnl_darwinex_eur += fa["daily_pnl"] * dwx_fx
+                realized_pnl_darwinex_eur += fa["realized_daily_pnl"] * dwx_fx
+                unrealized_pnl_darwinex_eur += fa["unrealized_pnl"] * dwx_fx
 
         detail_open_cnt = len(open_trades_fleet[acc_id])
         if fa["class"] in ["apex", "eod_futures", "ftmo", "darwinex"] and fa.get("snapshot_mode") in ["LIVE", "STALE"]:
@@ -9847,10 +9851,16 @@ with tab_fleet:
     util_pct = (total_active_risk_eur / total_fleet_buffer_eur * 100) if total_fleet_buffer_eur > 0 else 0.0
     c3.metric("Aktives Restrisiko (€)", f"{total_active_risk_eur:,.2f} €", f"Auslastung: {util_pct:.1f} % (von {total_fleet_buffer_eur:,.2f} €)", delta_color="inverse" if util_pct > 80 else "off")
 
-    c4.metric("Tages-PnL (Währungsgetrennt)", f"EUR-Desks: {daily_pnl_ftmo_eur:+,.2f} €", f"Futures: {daily_pnl_apex_usd:+,.2f} $", delta_color="normal")
+    total_eur_daily_pnl = daily_pnl_ftmo_eur + daily_pnl_darwinex_eur
+    c4.metric(
+        "Tages-PnL (Anbieter & Gesamt)",
+        f"EUR Gesamt: {total_eur_daily_pnl:+,.2f} €",
+        f"FTMO: {daily_pnl_ftmo_eur:+,.2f} € | Darwinex: {daily_pnl_darwinex_eur:+,.2f} € | MFFU: {daily_pnl_apex_usd:+,.2f} $",
+        delta_color="off",
+    )
     c4.caption(
-        f"Realisiert: EUR-Desks {realized_pnl_ftmo_eur:+,.2f} € | Futures {realized_pnl_futures_usd:+,.2f} $  \n"
-        f"Offen / Buch: EUR-Desks {unrealized_pnl_ftmo_eur:+,.2f} € | Futures {unrealized_pnl_futures_usd:+,.2f} $"
+        f"Realisiert: FTMO {realized_pnl_ftmo_eur:+,.2f} € | Darwinex {realized_pnl_darwinex_eur:+,.2f} € | MFFU {realized_pnl_futures_usd:+,.2f} $  \n"
+        f"Offen / Buch: FTMO {unrealized_pnl_ftmo_eur:+,.2f} € | Darwinex {unrealized_pnl_darwinex_eur:+,.2f} € | MFFU {unrealized_pnl_futures_usd:+,.2f} $"
     )
     
     st.markdown("---")
