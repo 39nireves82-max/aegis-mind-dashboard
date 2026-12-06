@@ -2330,6 +2330,11 @@ class ExecutorDaemon:
         self._journal_telemetry_dirty = False
         self._journal_telemetry_last_log_time = 0.0
         self._journal_telemetry_error_state = False
+        self._dwx_journal_telemetry_flight_active = False
+        self._dwx_journal_telemetry_dirty = False
+        self._dwx_journal_telemetry_last_log_time = 0.0
+        self._dwx_journal_telemetry_error_state = False
+        self._last_darwinex_journal_sig = None
         # Spooler Queue Verzeichnisse anlegen
         if EXECUTOR_SIGNALS_DIR:
             _sig_dir_path = Path(EXECUTOR_SIGNALS_DIR)
@@ -2471,6 +2476,116 @@ class ExecutorDaemon:
                 self._journal_telemetry_dirty = False
                 self._journal_telemetry_flight_active = True
                 asyncio.create_task(self._push_journal_telemetry_background())
+
+    def _trigger_darwinex_journal_telemetry_push(self):
+        if (
+            EXECUTOR_USER != "admin"
+            or not self._telemetry_enabled
+            or not TELEMETRY_SECRET_TOKEN
+            or self.kill_event.is_set()
+        ):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        dwx_journal_path = script_dir / "users" / "admin_darwinex" / "trade_journal.csv"
+        if not dwx_journal_path.exists():
+            return
+
+        try:
+            st = dwx_journal_path.stat()
+            current_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return
+
+        if current_sig == self._last_darwinex_journal_sig:
+            return
+
+        if self._dwx_journal_telemetry_flight_active:
+            self._dwx_journal_telemetry_dirty = True
+            return
+
+        self._dwx_journal_telemetry_flight_active = True
+        self._dwx_journal_telemetry_dirty = False
+        asyncio.create_task(self._push_darwinex_journal_telemetry_background())
+
+    async def _push_darwinex_journal_telemetry_background(self):
+        try:
+            if (
+                EXECUTOR_USER != "admin"
+                or not self._telemetry_enabled
+                or not TELEMETRY_SECRET_TOKEN
+                or self.kill_event.is_set()
+            ):
+                return
+
+            dwx_journal_path = script_dir / "users" / "admin_darwinex" / "trade_journal.csv"
+            if not dwx_journal_path.exists():
+                return
+
+            with JournalLock(dwx_journal_path):
+                if not dwx_journal_path.exists():
+                    return
+                st = dwx_journal_path.stat()
+                current_sig = (st.st_mtime_ns, st.st_size)
+                with open(dwx_journal_path, 'r', encoding='utf-8-sig') as f:
+                    csv_content = f.read()
+
+            if not csv_content.strip():
+                return
+
+            if len(csv_content.encode("utf-8")) > 2000000:
+                logging.warning("Darwinex-Journal-Telemetrie übersprungen: users/admin_darwinex/trade_journal.csv überschreitet 2 MB Limit.")
+                return
+
+            row_count = max(0, len([ln for ln in csv_content.splitlines() if ln.strip()]) - 1)
+            payload = {
+                "schema_version": 1,
+                "node_origin": NODE_ORIGIN,
+                "source": "darwinex",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "row_count": row_count,
+                "csv_content": csv_content
+            }
+
+            target_url = self._resolve_journal_telemetry_url()
+            if not target_url:
+                return
+
+            session = await self._get_telemetry_session()
+            headers = {
+                "Authorization": f"Bearer {TELEMETRY_SECRET_TOKEN}",
+                "Content-Type": "application/json"
+            }
+            async with session.post(target_url, json=payload, headers=headers) as resp:
+                if resp.status == 200:
+                    self._last_darwinex_journal_sig = current_sig
+                    if self._dwx_journal_telemetry_error_state:
+                        logging.info("Darwinex-Journal-Telemetrie zu Hetzner wiederhergestellt.")
+                        self._dwx_journal_telemetry_error_state = False
+                        self._dwx_journal_telemetry_last_log_time = 0.0
+                else:
+                    raise Exception(f"HTTP {resp.status} - {await resp.text()}")
+        except Exception as e:
+            self._dwx_journal_telemetry_error_state = True
+            now = time.monotonic()
+            if now - self._dwx_journal_telemetry_last_log_time >= 300.0:
+                logging.warning(f"Darwinex-Journal-Telemetrie-Push fehlgeschlagen: {e} (nächste Warnung in 5 Min.)")
+                self._dwx_journal_telemetry_last_log_time = now
+        finally:
+            self._dwx_journal_telemetry_flight_active = False
+            if (
+                self._dwx_journal_telemetry_dirty
+                and EXECUTOR_USER == "admin"
+                and self._telemetry_enabled
+                and TELEMETRY_SECRET_TOKEN
+                and not self.kill_event.is_set()
+            ):
+                self._dwx_journal_telemetry_dirty = False
+                self._dwx_journal_telemetry_flight_active = True
+                asyncio.create_task(self._push_darwinex_journal_telemetry_background())
 
     def _cleanup_fleet_snapshot(self):
         user_dir = self._get_user_dir()
@@ -2758,7 +2873,15 @@ class ExecutorDaemon:
                         k: v for k, v in snap.items()
                         if k in ("schema_version", "node_origin", "executor_mode", "updated_at", "kill_switch_active", "accounts")
                     }
+                    telemetry_accounts = dict(snap.get("accounts") or {})
+                    if EXECUTOR_USER == "admin" and "darwinex" not in telemetry_accounts:
+                        dwx_autark = self._read_darwinex_autark_snapshot(max_age_seconds=180.0)
+                        if isinstance(dwx_autark, dict) and dwx_autark:
+                            telemetry_accounts["darwinex"] = dwx_autark
+                    telemetry_payload["accounts"] = telemetry_accounts
                     asyncio.create_task(self._push_telemetry_background(telemetry_payload))
+                if EXECUTOR_USER == "admin":
+                    self._trigger_darwinex_journal_telemetry_push()
         except Exception as e:
             logging.error(f"Fehler beim Schreiben des Fleet-Snapshots: {e}")
             snap_tmp = self._get_user_dir() / "fleet_snapshot.tmp"
@@ -2822,6 +2945,41 @@ class ExecutorDaemon:
         except Exception as e:
             logging.error(f"Fehler beim Lesen der Darwinex-Konfiguration aus ticker_config.json: {e}")
         return {}
+
+    def _read_darwinex_autark_snapshot(self, max_age_seconds: float = 180.0) -> dict | None:
+        if EXECUTOR_USER != "admin":
+            return None
+        dwx_snap_path = script_dir / "users" / "admin_darwinex" / "fleet_snapshot.json"
+        if not dwx_snap_path.exists():
+            return None
+        try:
+            with open(dwx_snap_path, 'r', encoding='utf-8') as f:
+                snap_data = json.load(f)
+            if not isinstance(snap_data, dict):
+                return None
+            ts_raw = snap_data.get("updated_at") or snap_data.get("timestamp")
+            if not isinstance(ts_raw, str) or not ts_raw.strip():
+                return None
+            ts_str = ts_raw.strip()
+            if ts_str.endswith(("Z", "z")):
+                ts_str = ts_str[:-1] + "+00:00"
+            snap_dt = datetime.fromisoformat(ts_str)
+            if snap_dt.tzinfo is None:
+                snap_dt = snap_dt.replace(tzinfo=timezone.utc)
+            age_sec = (datetime.now(timezone.utc) - snap_dt).total_seconds()
+            if age_sec > float(max_age_seconds):
+                return None
+            accounts = snap_data.get("accounts")
+            if not isinstance(accounts, dict):
+                return None
+            dwx_acc = accounts.get("darwinex")
+            if isinstance(dwx_acc, dict) and dwx_acc:
+                return dict(dwx_acc)
+        except (PermissionError, OSError, json.JSONDecodeError, ValueError, TypeError):
+            return None
+        except Exception:
+            return None
+        return None
 
     def _resolve_account_display_name(
         self,
@@ -3398,10 +3556,75 @@ class ExecutorDaemon:
         while not self.kill_event.is_set():
             if KILL_SWITCH_PATH.exists():
                 if not self.lockdown_notified and not self.kill_in_progress:
-                    self.lockdown_notified = True
-                    await self.ops_reporter.send_message("🛑 <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nExecutor-Queue & Broker-Ausführung sind eingefroren. Aufhebung per <code>/unlock</code>.")
-                    if self.ops_token != TELEGRAM_BOT_TOKEN:
-                        await self.reporter.report_step_4_alert("Manueller Kill-Switch ausgelöst. Alle Adapter eingefroren.")
+                    if not OPS_LISTENER_ENABLED or EXECUTOR_USER == "admin_darwinex":
+                        self.kill_in_progress = True
+                        self.lockdown_notified = True
+                        try:
+                            dwx_acc = str(MT5_LOGIN) if MT5_LOGIN > 0 else "DARWINEX"
+                            if MT5_ENABLED:
+                                try:
+                                    mt5_res = await self.ftmo.flatten_account(dwx_acc)
+                                    mt5_res_str = str(mt5_res)
+                                except Exception as flat_err:
+                                    logging.error(f"Kill-Switch-Watcher [{EXECUTOR_USER}]: MT5 Flatten-Fehler: {flat_err}")
+                                    mt5_res_str = f"Fehler: {flat_err}"
+                            else:
+                                mt5_res_str = "DEAKTIVIERT"
+
+                            journal_path = self._get_user_dir() / "trade_journal.csv"
+                            closed_count = 0
+                            if journal_path.exists():
+                                try:
+                                    with JournalLock(journal_path):
+                                        with open(journal_path, 'r', encoding='utf-8-sig') as f:
+                                            reader = csv.reader(f)
+                                            raw_rows = list(reader)
+                                        if raw_rows:
+                                            header = raw_rows[0]
+                                            rows = [dict(zip(header, line)) for line in raw_rows[1:] if len(line) == len(header)]
+                                            for r in rows:
+                                                if str(r.get("status", "")).strip().upper() == "OPEN":
+                                                    r["status"] = "CLOSED"
+                                                    r["exit_date"] = datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M")
+                                                    r["exit_reason"] = "KILL_SWITCH_EMERGENCY"
+                                                    r["current_risk_eur"] = "0.00"
+                                                    ep = str(r.get("exit_price", "")).strip()
+                                                    if not ep:
+                                                        csl = str(r.get("current_sl", "")).strip()
+                                                        r["exit_price"] = csl if csl else str(r.get("entry_price", "")).strip()
+                                                    closed_count += 1
+
+                                            tmp_path = journal_path.with_suffix(".tmp")
+                                            with open(tmp_path, 'w', newline='', encoding='utf-8') as f:
+                                                writer = csv.DictWriter(f, fieldnames=header)
+                                                writer.writeheader()
+                                                writer.writerows(rows)
+                                            tmp_path.replace(journal_path)
+                                            self._trigger_journal_telemetry_push()
+                                except Exception as j_err:
+                                    logging.error(f"Kill-Switch-Watcher [{EXECUTOR_USER}]: Fehler beim Schließen offener Journal-Trades: {j_err}")
+
+                            report = (
+                                f"🚨 <b>NOTAUS VOLLZOGEN ({html.escape(str(EXECUTOR_USER))})</b>\n"
+                                f"Sperrdatei: <code>{html.escape(str(KILL_SWITCH_PATH.name))}</code> AKTIV\n"
+                                f"MT5 Darwinex Flatten: {html.escape(mt5_res_str)}\n"
+                                f"Journal: {closed_count} offene Trades als CLOSED markiert.\n\n"
+                                f"Daemon bleibt im Standby bis <code>/unlock</code>."
+                            )
+                            await self.ops_reporter.send_message(report)
+                            if self.ops_token != TELEGRAM_BOT_TOKEN:
+                                await self.reporter.report_step_4_alert(
+                                    f"<b>NOTAUS VOLLZOGEN ({html.escape(str(EXECUTOR_USER))})</b>\n"
+                                    f"MT5 Darwinex Flatten: {html.escape(mt5_res_str)}\n"
+                                    f"Journal: {closed_count} offene Trades geschlossen. Standby bis /unlock."
+                                )
+                        finally:
+                            self.kill_in_progress = False
+                    else:
+                        self.lockdown_notified = True
+                        await self.ops_reporter.send_message("🛑 <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nExecutor-Queue & Broker-Ausführung sind eingefroren. Aufhebung per <code>/unlock</code>.")
+                        if self.ops_token != TELEGRAM_BOT_TOKEN:
+                            await self.reporter.report_step_4_alert("Manueller Kill-Switch ausgelöst. Alle Adapter eingefroren.")
             else:
                 if self.lockdown_notified:
                     self.lockdown_notified = False
@@ -6432,6 +6655,93 @@ class ExecutorDaemon:
         pending_count = len(list(self.dir_pending.glob("*.json")))
         rejected_count = len(list(self.dir_rejected.glob("*.json")))
         
+        darwinex_status_block = ""
+        if EXECUTOR_USER == "admin" and not bool(self._load_darwinex_account_config()):
+            dwx_snap_path = script_dir / "users" / "admin_darwinex" / "fleet_snapshot.json"
+            dwx_snap_data = None
+            if dwx_snap_path.exists():
+                try:
+                    with open(dwx_snap_path, 'r', encoding='utf-8') as f:
+                        loaded_dwx = json.load(f)
+                    if isinstance(loaded_dwx, dict):
+                        dwx_snap_data = loaded_dwx
+                except (PermissionError, OSError, json.JSONDecodeError, ValueError, TypeError):
+                    dwx_snap_data = None
+                except Exception:
+                    dwx_snap_data = None
+
+            if dwx_snap_data is None:
+                darwinex_status_block = (
+                    f"🦅 <b>MT5 DARWINEX (Autark)</b>\n"
+                    f"Status: GETRENNT (Kein Snapshot vorhanden)\n\n"
+                )
+            else:
+                dwx_age = None
+                dwx_ts_raw = dwx_snap_data.get("updated_at") or dwx_snap_data.get("timestamp")
+                if isinstance(dwx_ts_raw, str) and dwx_ts_raw.strip():
+                    try:
+                        dwx_ts_str = dwx_ts_raw.strip()
+                        if dwx_ts_str.endswith(("Z", "z")):
+                            dwx_ts_str = dwx_ts_str[:-1] + "+00:00"
+                        dwx_dt = datetime.fromisoformat(dwx_ts_str)
+                        if dwx_dt.tzinfo is None:
+                            dwx_dt = dwx_dt.replace(tzinfo=timezone.utc)
+                        dwx_age = (datetime.now(timezone.utc) - dwx_dt).total_seconds()
+                    except (ValueError, TypeError):
+                        dwx_age = None
+
+                dwx_accounts = dwx_snap_data.get("accounts")
+                dwx_acc = dwx_accounts.get("darwinex") if isinstance(dwx_accounts, dict) else None
+                has_dwx_acc = isinstance(dwx_acc, dict) and bool(dwx_acc)
+
+                if dwx_age is not None and dwx_age <= 180.0 and has_dwx_acc:
+                    dwx_status_str = "VERBUNDEN" if dwx_acc.get("live_connected") is True else "GETRENNT (MT5 offline)"
+                    dwx_login = str(dwx_acc.get("account_id") or "N/A").strip() or "N/A"
+                    dwx_curr = str(dwx_acc.get("currency") or "EUR").strip() or "EUR"
+                    try:
+                        dwx_bal = float(dwx_acc.get("balance", 0.0) or 0.0)
+                    except (ValueError, TypeError):
+                        dwx_bal = 0.0
+                    try:
+                        dwx_eq = float(dwx_acc.get("equity", 0.0) or 0.0)
+                    except (ValueError, TypeError):
+                        dwx_eq = 0.0
+                    darwinex_status_block = (
+                        f"🦅 <b>MT5 DARWINEX (Autark)</b>\n"
+                        f"Status: {dwx_status_str}\n"
+                        f"Login: <code>{html.escape(dwx_login)}</code>\n"
+                        f"Balance: {dwx_bal:,.2f} {html.escape(dwx_curr)}\n"
+                        f"Equity: {dwx_eq:,.2f} {html.escape(dwx_curr)}\n\n"
+                    )
+                else:
+                    if dwx_age is not None:
+                        dwx_stale_status = f"VERALTET ({max(0, int(dwx_age))}s alt)"
+                    else:
+                        dwx_stale_status = "VERALTET"
+                    if has_dwx_acc:
+                        dwx_login = str(dwx_acc.get("account_id") or "N/A").strip() or "N/A"
+                        dwx_curr = str(dwx_acc.get("currency") or "EUR").strip() or "EUR"
+                        try:
+                            dwx_bal = float(dwx_acc.get("balance", 0.0) or 0.0)
+                        except (ValueError, TypeError):
+                            dwx_bal = 0.0
+                        try:
+                            dwx_eq = float(dwx_acc.get("equity", 0.0) or 0.0)
+                        except (ValueError, TypeError):
+                            dwx_eq = 0.0
+                        darwinex_status_block = (
+                            f"🦅 <b>MT5 DARWINEX (Autark)</b>\n"
+                            f"Status: {dwx_stale_status}\n"
+                            f"Login: <code>{html.escape(dwx_login)}</code>\n"
+                            f"Balance: {dwx_bal:,.2f} {html.escape(dwx_curr)}\n"
+                            f"Equity: {dwx_eq:,.2f} {html.escape(dwx_curr)}\n\n"
+                        )
+                    else:
+                        darwinex_status_block = (
+                            f"🦅 <b>MT5 DARWINEX (Autark)</b>\n"
+                            f"Status: {dwx_stale_status}\n\n"
+                        )
+
         report = (
             f"📊 <b>SYSTEM STATUS</b>\n"
             f"Node: <code>{html.escape(NODE_ORIGIN)}</code>\n"
@@ -6445,6 +6755,7 @@ class ExecutorDaemon:
             f"Status: {mt5_status}\n"
             f"Login: <code>{html.escape(mt5_login_str)}</code>\n"
             f"Server: <code>{html.escape(mt5_server_str)}</code>\n\n"
+            f"{darwinex_status_block}"
             f"📂 <b>QUEUES</b>\n"
             f"Pending: {pending_count}\n"
             f"Rejected: {rejected_count}"
@@ -7922,6 +8233,92 @@ async def run_test_battery():
         daemon._journal_telemetry_dirty = False
         daemon._journal_telemetry_flight_active = False
 
+    logging.info("--- STARTING TEST 12b: Darwinex-Huckepack-Journal-Sync ---")
+    t12b_mod_globals = globals()
+    t12b_old_url = TELEMETRY_ENDPOINT_URL
+    t12b_old_token = TELEMETRY_SECRET_TOKEN
+    t12b_old_journal_env = os.environ.get("TELEMETRY_JOURNAL_ENDPOINT_URL")
+    t12b_old_executor_user = t12b_mod_globals["EXECUTOR_USER"]
+    t12b_dwx_dir = script_dir / "users" / "admin_darwinex"
+    t12b_dwx_journal = t12b_dwx_dir / "trade_journal.csv"
+    t12b_dwx_dir_existed = t12b_dwx_dir.exists()
+    t12b_dwx_journal_existed = t12b_dwx_journal.exists()
+    try:
+        if "TELEMETRY_JOURNAL_ENDPOINT_URL" in os.environ:
+            del os.environ["TELEMETRY_JOURNAL_ENDPOINT_URL"]
+
+        if not t12b_dwx_journal_existed:
+            t12b_dwx_dir.mkdir(parents=True, exist_ok=True)
+            with open(t12b_dwx_journal, "w", encoding="utf-8", newline="") as f:
+                f.write("id,account_name,symbol,status\nDWX_T12B,Darwinex Zero,XAUUSD,OPEN\n")
+
+        t12b_st = t12b_dwx_journal.stat()
+        t12b_sig = (t12b_st.st_mtime_ns, t12b_st.st_size)
+
+        t12b_mod_globals["EXECUTOR_USER"] = "admin"
+        daemon._telemetry_enabled = True
+        TELEMETRY_ENDPOINT_URL = "http://127.0.0.1:65535/api/telemetry/fleet"
+        TELEMETRY_SECRET_TOKEN = "TEST_TOKEN"
+
+        # 1) Unveränderte Signatur darf keinen Push und kein Dirty-Flag auslösen
+        daemon._last_darwinex_journal_sig = t12b_sig
+        daemon._dwx_journal_telemetry_flight_active = False
+        daemon._dwx_journal_telemetry_dirty = False
+        daemon._trigger_darwinex_journal_telemetry_push()
+        assert daemon._dwx_journal_telemetry_flight_active is False, "Test 12b: Unveränderte Signatur darf keinen Push auslösen!"
+        assert daemon._dwx_journal_telemetry_dirty is False, "Test 12b: Unveränderte Signatur darf _dwx_journal_telemetry_dirty nicht setzen!"
+
+        # 2) Geänderte Signatur bei aktivem Flight setzt Dirty-Coalescing-Guard
+        daemon._last_darwinex_journal_sig = None
+        daemon._dwx_journal_telemetry_flight_active = True
+        daemon._dwx_journal_telemetry_dirty = False
+        daemon._trigger_darwinex_journal_telemetry_push()
+        assert daemon._dwx_journal_telemetry_dirty is True, "Test 12b: Coalescing-Flag _dwx_journal_telemetry_dirty wurde nicht gesetzt!"
+
+        # 3) Fehlgeschlagener Hintergrund-Push setzt Flight-Flag zurück, ohne Signatur vorzuziehen
+        daemon._dwx_journal_telemetry_dirty = False
+        daemon._dwx_journal_telemetry_flight_active = True
+        daemon._last_darwinex_journal_sig = None
+        await daemon._push_darwinex_journal_telemetry_background()
+        assert daemon._dwx_journal_telemetry_flight_active is False, "Test 12b: _dwx_journal_telemetry_flight_active wurde nicht zurückgesetzt!"
+        assert daemon._last_darwinex_journal_sig is None, "Test 12b: _last_darwinex_journal_sig darf bei fehlgeschlagenem Push nicht aktualisiert werden!"
+
+        # 4) Gleis-2-Instanz darf Huckepack-Push nicht auslösen
+        t12b_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        daemon._last_darwinex_journal_sig = None
+        daemon._dwx_journal_telemetry_flight_active = False
+        daemon._dwx_journal_telemetry_dirty = False
+        daemon._trigger_darwinex_journal_telemetry_push()
+        assert daemon._dwx_journal_telemetry_flight_active is False, "Test 12b: Nicht-admin Instanz darf Huckepack-Push nicht auslösen!"
+
+        logging.info("Test 12b: Darwinex-Huckepack-Journal-Sync erfolgreich.")
+    finally:
+        TELEMETRY_ENDPOINT_URL = t12b_old_url
+        TELEMETRY_SECRET_TOKEN = t12b_old_token
+        t12b_mod_globals["EXECUTOR_USER"] = t12b_old_executor_user
+        if t12b_old_journal_env is not None:
+            os.environ["TELEMETRY_JOURNAL_ENDPOINT_URL"] = t12b_old_journal_env
+        elif "TELEMETRY_JOURNAL_ENDPOINT_URL" in os.environ:
+            del os.environ["TELEMETRY_JOURNAL_ENDPOINT_URL"]
+        daemon._telemetry_enabled = False
+        daemon._dwx_journal_telemetry_flight_active = False
+        daemon._dwx_journal_telemetry_dirty = False
+        daemon._dwx_journal_telemetry_last_log_time = 0.0
+        daemon._dwx_journal_telemetry_error_state = False
+        daemon._last_darwinex_journal_sig = None
+        if not t12b_dwx_journal_existed:
+            for cleanup_p in (t12b_dwx_journal, t12b_dwx_journal.with_suffix(".lock")):
+                if cleanup_p.exists():
+                    try:
+                        cleanup_p.unlink()
+                    except OSError:
+                        pass
+            if not t12b_dwx_dir_existed and t12b_dwx_dir.exists():
+                try:
+                    t12b_dwx_dir.rmdir()
+                except OSError:
+                    pass
+
     logging.info("--- STARTING TEST 13: Log-Secret-Masking Selbsttest ---")
     sample_tg_url = "https://api.telegram.org/bot123456789:ABCdef_GhI-123/getUpdates"
     masked_tg_url = _mask_sensitive_text(sample_tg_url)
@@ -9246,6 +9643,240 @@ async def run_test_battery():
         daemon._load_lab_accounts_config = orig_t19_load_lab_cfg
         yf.Ticker = orig_t19_yf_ticker
         shutil.rmtree(t19_tmp_dir, ignore_errors=True)
+
+    logging.info("--- STARTING TEST 20: Darwinex Huckepack-Snapshot, /kill-Flatten & /status-Block ---")
+    t20_mod_globals = globals()
+    t20_tmp_dir = script_dir / "users" / f"_test20_tmp_{uuid.uuid4().hex[:8]}"
+    t20_dwx_dir = script_dir / "users" / "admin_darwinex"
+    t20_dwx_snap_path = t20_dwx_dir / "fleet_snapshot.json"
+    t20_dwx_dir_existed = t20_dwx_dir.exists()
+    t20_dwx_snap_existed = t20_dwx_snap_path.exists()
+    t20_orig_dwx_snap_bytes = t20_dwx_snap_path.read_bytes() if t20_dwx_snap_existed else None
+
+    orig_t20_executor_user = t20_mod_globals["EXECUTOR_USER"]
+    orig_t20_ops_listener = t20_mod_globals["OPS_LISTENER_ENABLED"]
+    orig_t20_nt8_enabled = t20_mod_globals["NT8_ENABLED"]
+    orig_t20_mt5_enabled = t20_mod_globals["MT5_ENABLED"]
+    orig_t20_mt5_login = t20_mod_globals["MT5_LOGIN"]
+    orig_t20_kill_switch_path = t20_mod_globals["KILL_SWITCH_PATH"]
+    orig_t20_get_user_dir = daemon._get_user_dir
+    orig_t20_ftmo_flatten = daemon.ftmo.flatten_account
+    orig_t20_ops_send = daemon.ops_reporter.send_message
+    orig_t20_rep_alert = daemon.reporter.report_step_4_alert
+    orig_t20_lockdown_notified = daemon.lockdown_notified
+    orig_t20_kill_in_progress = daemon.kill_in_progress
+
+    t20_flatten_calls = []
+    t20_ops_msgs = []
+    t20_alert_msgs = []
+
+    async def _mock_t20_flatten_account(account_id: str) -> bool:
+        t20_flatten_calls.append(str(account_id))
+        return True
+
+    async def _mock_t20_ops_send(msg: str):
+        t20_ops_msgs.append(str(msg))
+
+    async def _mock_t20_rep_alert(msg: str):
+        t20_alert_msgs.append(str(msg))
+
+    try:
+        t20_tmp_dir.mkdir(parents=True, exist_ok=True)
+        t20_dwx_dir.mkdir(parents=True, exist_ok=True)
+        daemon.ftmo.flatten_account = _mock_t20_flatten_account
+        daemon.ops_reporter.send_message = _mock_t20_ops_send
+        daemon.reporter.report_step_4_alert = _mock_t20_rep_alert
+
+        # Teil 20a: Huckepack-Snapshot & Telemetrie-Leser
+        t20_fresh_snap = {
+            "schema_version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "accounts": {
+                "darwinex": {
+                    "account_id": "3000114827",
+                    "currency": "EUR",
+                    "live_connected": True,
+                    "balance": 25000.0,
+                    "equity": 25120.50,
+                    "daily_buffer": 0.0,
+                    "max_dd_buffer": 2500.0,
+                }
+            },
+        }
+        with open(t20_dwx_snap_path, "w", encoding="utf-8") as f:
+            json.dump(t20_fresh_snap, f, indent=4)
+
+        t20_mod_globals["EXECUTOR_USER"] = "admin"
+        t20_dwx_read_admin = daemon._read_darwinex_autark_snapshot(max_age_seconds=180.0)
+        assert isinstance(t20_dwx_read_admin, dict), f"Test 20a: Erwartet Dict bei admin, erhalten: {t20_dwx_read_admin}"
+        assert t20_dwx_read_admin.get("account_id") == "3000114827", f"Test 20a: Falsche account_id: {t20_dwx_read_admin}"
+        assert abs(float(t20_dwx_read_admin.get("equity", 0.0)) - 25120.50) < 1e-6, f"Test 20a: Falsche equity: {t20_dwx_read_admin}"
+
+        t20_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        t20_dwx_read_dwx = daemon._read_darwinex_autark_snapshot(max_age_seconds=180.0)
+        assert t20_dwx_read_dwx is None, f"Test 20a: Erwartet None bei admin_darwinex, erhalten: {t20_dwx_read_dwx}"
+
+        t20_stale_snap = {
+            "schema_version": 1,
+            "updated_at": (datetime.now(timezone.utc) - timedelta(seconds=300)).isoformat(),
+            "accounts": {
+                "darwinex": {
+                    "account_id": "3000114827",
+                    "currency": "EUR",
+                    "live_connected": True,
+                    "balance": 25000.0,
+                    "equity": 25120.50,
+                    "daily_buffer": 0.0,
+                    "max_dd_buffer": 2500.0,
+                }
+            },
+        }
+        with open(t20_dwx_snap_path, "w", encoding="utf-8") as f:
+            json.dump(t20_stale_snap, f, indent=4)
+
+        t20_mod_globals["EXECUTOR_USER"] = "admin"
+        t20_dwx_read_stale = daemon._read_darwinex_autark_snapshot(max_age_seconds=180.0)
+        assert t20_dwx_read_stale is None, f"Test 20a: Erwartet None bei veraltetem Snapshot, erhalten: {t20_dwx_read_stale}"
+
+        # Teil 20b: /kill-Schutz für Gleis 2
+        t20_ks_path = t20_tmp_dir / "KILL_SWITCH"
+        t20_mod_globals["KILL_SWITCH_PATH"] = t20_ks_path
+        t20_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        t20_mod_globals["OPS_LISTENER_ENABLED"] = False
+        t20_mod_globals["MT5_ENABLED"] = True
+        t20_mod_globals["MT5_LOGIN"] = 3000114827
+        daemon._get_user_dir = lambda username=None: t20_tmp_dir
+        daemon.lockdown_notified = False
+        daemon.kill_in_progress = False
+        t20_flatten_calls.clear()
+        t20_ops_msgs.clear()
+
+        t20_journal_header = [
+            "id", "account_name", "entry_date", "exit_date", "symbol", "name", "direction",
+            "signal_price", "entry_price", "currency", "fx_rate", "position_size", "contract_type",
+            "point_value", "base_currency", "invest_eur", "sl_price", "current_sl", "tp_price",
+            "planned_risk_eur", "current_risk_eur", "est_fees_eur", "master_score", "setup_type",
+            "mc_robustness", "atr_days", "exit_mode", "status", "exit_price", "pnl_eur",
+            "pnl_pct", "r_multiple", "exit_reason", "notes", "strategy_version", "execution_type",
+        ]
+        t20_journal_row = {col: "" for col in t20_journal_header}
+        t20_journal_row.update({
+            "id": "DWX_KILL_2001",
+            "account_name": "Darwinex Zero",
+            "symbol": "XAUUSD",
+            "direction": "LONG",
+            "entry_price": "2650.0",
+            "sl_price": "2640.0",
+            "current_sl": "2640.0",
+            "planned_risk_eur": "125.00",
+            "current_risk_eur": "125.00",
+            "status": "OPEN",
+        })
+        t20_journal_path = t20_tmp_dir / "trade_journal.csv"
+        with open(t20_journal_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=t20_journal_header)
+            writer.writeheader()
+            writer.writerow(t20_journal_row)
+
+        with open(t20_ks_path, "w", encoding="utf-8") as f:
+            f.write("TEST_20B_KILL_SWITCH")
+
+        await asyncio.sleep(1.3)
+
+        assert len(t20_flatten_calls) == 1, f"Test 20b: Erwartet genau 1 flatten_account-Aufruf, erhalten: {len(t20_flatten_calls)}"
+        assert t20_flatten_calls[0] == "3000114827", f"Test 20b: Erwartet Account-ID '3000114827', erhalten: '{t20_flatten_calls[0]}'"
+        assert len(t20_ops_msgs) >= 1, "Test 20b: Erwartet Telegram-Vollzugsmeldung nach Gleis-2-Notaus!"
+
+        t20_closed_row = None
+        with open(t20_journal_path, "r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                if str(row.get("id", "")).strip() == "DWX_KILL_2001":
+                    t20_closed_row = row
+                    break
+
+        assert t20_closed_row is not None, "Test 20b: Trade DWX_KILL_2001 fehlt im Journal!"
+        assert str(t20_closed_row.get("status", "")).strip().upper() == "CLOSED", f"Test 20b: Erwartet CLOSED, erhalten: {t20_closed_row.get('status')}"
+        assert str(t20_closed_row.get("exit_reason", "")).strip() == "KILL_SWITCH_EMERGENCY", f"Test 20b: Falscher exit_reason: {t20_closed_row.get('exit_reason')}"
+        assert str(t20_closed_row.get("current_risk_eur", "")).strip() == "0.00", f"Test 20b: Erwartet current_risk_eur='0.00', erhalten: {t20_closed_row.get('current_risk_eur')}"
+        assert str(t20_closed_row.get("exit_price", "")).strip() == "2640.0", f"Test 20b: Erwartet exit_price='2640.0', erhalten: {t20_closed_row.get('exit_price')}"
+
+        t20_ks_path.unlink()
+        await asyncio.sleep(0.75)
+
+        assert daemon.lockdown_notified is False, "Test 20b: daemon.lockdown_notified wurde nach Entfernen von KILL_SWITCH nicht zurückgesetzt!"
+        assert daemon.kill_in_progress is False, "Test 20b: daemon.kill_in_progress wurde nach Entfernen von KILL_SWITCH nicht zurückgesetzt!"
+
+        # Teil 20c: /status-Ausgabe auf Haupt-Dämon
+        t20_empty_user_dir = t20_tmp_dir / "empty_admin"
+        t20_empty_user_dir.mkdir(parents=True, exist_ok=True)
+        t20_mod_globals["EXECUTOR_USER"] = "admin"
+        t20_mod_globals["NT8_ENABLED"] = False
+        t20_mod_globals["MT5_ENABLED"] = False
+        daemon._get_user_dir = lambda username=None: t20_empty_user_dir
+
+        # Fall 1: Frischer Darwinex-Snapshot
+        t20_fresh_snap["updated_at"] = datetime.now(timezone.utc).isoformat()
+        with open(t20_dwx_snap_path, "w", encoding="utf-8") as f:
+            json.dump(t20_fresh_snap, f, indent=4)
+
+        t20_ops_msgs.clear()
+        await daemon._cmd_status()
+        assert len(t20_ops_msgs) == 1, f"Test 20c (Fall 1): Erwartet 1 Status-Nachricht, erhalten: {len(t20_ops_msgs)}"
+        t20_msg_fresh = t20_ops_msgs[0]
+        for expected_tok in ("MT5 DARWINEX (Autark)", "VERBUNDEN", "3000114827", "25,000.00", "25,120.50"):
+            assert expected_tok in t20_msg_fresh, f"Test 20c (Fall 1): '{expected_tok}' fehlt in /status:\n{t20_msg_fresh}"
+
+        # Fall 2: Veralteter Darwinex-Snapshot (> 180s)
+        t20_stale_snap["updated_at"] = (datetime.now(timezone.utc) - timedelta(seconds=300)).isoformat()
+        with open(t20_dwx_snap_path, "w", encoding="utf-8") as f:
+            json.dump(t20_stale_snap, f, indent=4)
+
+        t20_ops_msgs.clear()
+        await daemon._cmd_status()
+        assert len(t20_ops_msgs) == 1, f"Test 20c (Fall 2): Erwartet 1 Status-Nachricht, erhalten: {len(t20_ops_msgs)}"
+        t20_msg_stale = t20_ops_msgs[0]
+        assert "MT5 DARWINEX (Autark)" in t20_msg_stale and "VERALTET" in t20_msg_stale, (
+            f"Test 20c (Fall 2): Erwartet 'MT5 DARWINEX (Autark)' und 'VERALTET' in /status:\n{t20_msg_stale}"
+        )
+
+        # Fall 3: Fehlender Darwinex-Snapshot
+        t20_dwx_snap_path.unlink()
+        t20_ops_msgs.clear()
+        await daemon._cmd_status()
+        assert len(t20_ops_msgs) == 1, f"Test 20c (Fall 3): Erwartet 1 Status-Nachricht, erhalten: {len(t20_ops_msgs)}"
+        t20_msg_missing = t20_ops_msgs[0]
+        assert "MT5 DARWINEX (Autark)" in t20_msg_missing and "GETRENNT" in t20_msg_missing, (
+            f"Test 20c (Fall 3): Erwartet 'MT5 DARWINEX (Autark)' und 'GETRENNT' in /status:\n{t20_msg_missing}"
+        )
+
+        logging.info("Test 20: Darwinex Huckepack-Snapshot, /kill-Flatten & /status-Block erfolgreich.")
+    finally:
+        t20_mod_globals["EXECUTOR_USER"] = orig_t20_executor_user
+        t20_mod_globals["OPS_LISTENER_ENABLED"] = orig_t20_ops_listener
+        t20_mod_globals["NT8_ENABLED"] = orig_t20_nt8_enabled
+        t20_mod_globals["MT5_ENABLED"] = orig_t20_mt5_enabled
+        t20_mod_globals["MT5_LOGIN"] = orig_t20_mt5_login
+        t20_mod_globals["KILL_SWITCH_PATH"] = orig_t20_kill_switch_path
+        daemon._get_user_dir = orig_t20_get_user_dir
+        daemon.ftmo.flatten_account = orig_t20_ftmo_flatten
+        daemon.ops_reporter.send_message = orig_t20_ops_send
+        daemon.reporter.report_step_4_alert = orig_t20_rep_alert
+        daemon.lockdown_notified = orig_t20_lockdown_notified
+        daemon.kill_in_progress = orig_t20_kill_in_progress
+        if t20_dwx_snap_existed and t20_orig_dwx_snap_bytes is not None:
+            t20_dwx_dir.mkdir(parents=True, exist_ok=True)
+            t20_dwx_snap_path.write_bytes(t20_orig_dwx_snap_bytes)
+        elif t20_dwx_snap_path.exists():
+            try:
+                t20_dwx_snap_path.unlink()
+            except OSError:
+                pass
+        if not t20_dwx_dir_existed and t20_dwx_dir.exists():
+            try:
+                t20_dwx_dir.rmdir()
+            except OSError:
+                pass
+        shutil.rmtree(t20_tmp_dir, ignore_errors=True)
 
     logging.info("Beende Testbatterie, räume Tasks auf...")
     daemon.kill_event.set()

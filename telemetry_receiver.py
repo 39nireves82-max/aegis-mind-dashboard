@@ -121,7 +121,8 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
         if self.path == '/api/telemetry/fleet':
             allowed_keys = {
                 "schema_version", "updated_at", "accounts", "node_origin",
-                "executor_mode", "kill_switch_active", "timestamp", "live_prices"
+                "executor_mode", "kill_switch_active", "timestamp", "live_prices",
+                "darwinex"
             }
             required_keys = {"schema_version", "updated_at", "accounts"}
             
@@ -146,6 +147,39 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(acc_v, dict) or not required_acc_keys.issubset(set(acc_v.keys())):
                     return self.send_json(400, {"error": "Bad Request - invalid account structure"})
 
+            if "darwinex" in payload and payload["darwinex"] is not None:
+                dx = payload["darwinex"]
+                if not isinstance(dx, dict) or not dx:
+                    return self.send_json(400, {"error": "Bad Request - darwinex must be a non-empty object"})
+
+                if "accounts" in dx:
+                    dx_allowed_keys = {
+                        "schema_version", "updated_at", "accounts", "node_origin",
+                        "executor_mode", "kill_switch_active", "timestamp", "live_prices",
+                        "stale"
+                    }
+                    if not set(dx.keys()).issubset(dx_allowed_keys):
+                        return self.send_json(400, {"error": "Bad Request - Unknown keys in darwinex payload"})
+
+                    dx_accounts = dx["accounts"]
+                    if not isinstance(dx_accounts, dict) or not dx_accounts:
+                        return self.send_json(400, {"error": "Bad Request - darwinex accounts must be a non-empty object"})
+                    for dx_acc_k, dx_acc_v in dx_accounts.items():
+                        if not isinstance(dx_acc_v, dict) or not required_acc_keys.issubset(set(dx_acc_v.keys())):
+                            return self.send_json(400, {"error": "Bad Request - invalid darwinex account structure"})
+
+                    if "updated_at" in dx and dx["updated_at"] is not None:
+                        if not isinstance(dx["updated_at"], str):
+                            return self.send_json(400, {"error": "Bad Request - Invalid darwinex ISO-8601 timestamp"})
+                        try:
+                            dx_ts_str = dx["updated_at"][:-1] + "+00:00" if dx["updated_at"].endswith("Z") else dx["updated_at"]
+                            datetime.fromisoformat(dx_ts_str)
+                        except ValueError:
+                            return self.send_json(400, {"error": "Bad Request - Invalid darwinex ISO-8601 timestamp"})
+                else:
+                    if not required_acc_keys.issubset(set(dx.keys())):
+                        return self.send_json(400, {"error": "Bad Request - invalid darwinex account structure"})
+
             if not isinstance(payload["updated_at"], str):
                 return self.send_json(400, {"error": "Bad Request - Invalid ISO-8601 timestamp"})
 
@@ -169,7 +203,7 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
 
         elif self.path == '/api/telemetry/journal':
             required_keys = {"schema_version", "updated_at", "csv_content"}
-            allowed_keys = {"schema_version", "updated_at", "csv_content", "node_origin", "row_count"}
+            allowed_keys = {"schema_version", "updated_at", "csv_content", "node_origin", "row_count", "source"}
 
             if not required_keys.issubset(payload_keys):
                 return self.send_json(400, {"error": "Bad Request - Missing required keys"})
@@ -204,7 +238,21 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
                 if "id" not in header_cols or "status" not in header_cols:
                     return self.send_json(400, {"error": "Invalid CSV header"})
 
-            if not self.save_journal(csv_content):
+            raw_source = payload.get("source")
+            if raw_source is None:
+                source = "primary"
+            elif not isinstance(raw_source, str) or raw_source not in ("primary", "darwinex"):
+                return self.send_json(400, {"error": "Bad Request - Invalid source"})
+            else:
+                source = raw_source
+
+            target_filename = (
+                "netcup_darwinex_trade_journal.csv"
+                if source == "darwinex"
+                else "netcup_trade_journal.csv"
+            )
+
+            if not self.save_journal(csv_content, target_filename=target_filename):
                 return self.send_json(500, {"error": "Internal Server Error during write"})
 
             self.send_json(200, {"status": "ok"})
@@ -242,7 +290,7 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
                     except:
                         pass
 
-    def save_journal(self, csv_content: str) -> bool:
+    def save_journal(self, csv_content: str, target_filename: str = "netcup_trade_journal.csv") -> bool:
         test_dir = os.environ.get("_TEST_TARGET_DIR")
         if test_dir:
             target_dir = test_dir
@@ -252,10 +300,11 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
             target_dir = os.path.join(base_dir, "users", user)
             os.makedirs(target_dir, exist_ok=True)
 
-        target_path = os.path.join(target_dir, "netcup_trade_journal.csv")
+        target_path = os.path.join(target_dir, target_filename)
         tid = threading.get_native_id()
         uid = uuid.uuid4().hex
-        tmp_path = os.path.join(target_dir, f"netcup_trade_journal.{tid}.{uid}.tmp")
+        tmp_prefix = target_filename[:-4] if target_filename.endswith(".csv") else target_filename
+        tmp_path = os.path.join(target_dir, f"{tmp_prefix}.{tid}.{uid}.tmp")
 
         with _write_lock:
             try:
@@ -377,6 +426,110 @@ def run_self_test():
             with open(journal_target_path, 'r', encoding='utf-8', newline='') as jf:
                 assert jf.read() == valid_csv_content, "Journal content mismatch"
             
+            # Test 9: Darwinex-Schema-Validierung
+            base_acc = {"acc1": {"account_id": "a", "currency": "USD", "equity": 1, "daily_buffer": 1, "max_dd_buffer": 1}}
+            invalid_dx_cases = [
+                ("non_dict", "invalid_darwinex"),
+                ("empty_dict", {}),
+                ("missing_acc_keys", {"accounts": {"dw1": {"account_id": "DW_1", "currency": "EUR"}}}),
+                ("unknown_sub_key", {
+                    "accounts": {"dw1": {"account_id": "DW_1", "currency": "EUR", "equity": 1000, "daily_buffer": 50, "max_dd_buffer": 100}},
+                    "unknown_field": True
+                }),
+                ("invalid_dx_timestamp", {
+                    "updated_at": "not-a-timestamp",
+                    "accounts": {"dw1": {"account_id": "DW_1", "currency": "EUR", "equity": 1000, "daily_buffer": 50, "max_dd_buffer": 100}}
+                }),
+                ("direct_missing_keys", {"account_id": "DW_1", "currency": "EUR"}),
+            ]
+            for case_name, bad_dx in invalid_dx_cases:
+                bad_dx_payload = json.dumps({
+                    "schema_version": 1,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "accounts": base_acc,
+                    "darwinex": bad_dx
+                })
+                conn.request("POST", "/api/telemetry/fleet", bad_dx_payload, {"Content-Type": "application/json", "Authorization": "Bearer VALIDTOKEN_12345678901234567890123"})
+                r = conn.getresponse()
+                assert r.status == 400, f"Darwinex validation test ({case_name}) failed (got {r.status})"
+                r.read()
+
+            # Test 10: Darwinex-Huckepack-Persistenzerfolg
+            dx_null_payload = json.dumps({
+                "schema_version": 1,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "accounts": base_acc,
+                "darwinex": None
+            })
+            conn.request("POST", "/api/telemetry/fleet", dx_null_payload, {"Content-Type": "application/json", "Authorization": "Bearer VALIDTOKEN_12345678901234567890123"})
+            r = conn.getresponse()
+            assert r.status == 200, f"Darwinex null test failed (got {r.status})"
+            r.read()
+
+            dx_old_ts = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            dx_sub_snapshot = {
+                "schema_version": 1,
+                "updated_at": dx_old_ts,
+                "node_origin": "netcup-gleis2",
+                "stale": True,
+                "accounts": {
+                    "dw_zero": {
+                        "account_id": "DW_ZERO_01",
+                        "currency": "EUR",
+                        "equity": 100000.0,
+                        "daily_buffer": 2500.0,
+                        "max_dd_buffer": 5000.0
+                    }
+                }
+            }
+            dx_valid_payload = json.dumps({
+                "schema_version": 1,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "accounts": base_acc,
+                "darwinex": dx_sub_snapshot
+            })
+            conn.request("POST", "/api/telemetry/fleet", dx_valid_payload, {"Content-Type": "application/json", "Authorization": "Bearer VALIDTOKEN_12345678901234567890123"})
+            r = conn.getresponse()
+            assert r.status == 200, f"Darwinex persistence test failed (got {r.status})"
+            r.read()
+            snapshot_target_path = os.path.join(temp_dir, "fleet_snapshot.json")
+            assert os.path.exists(snapshot_target_path), "Fleet snapshot file not saved"
+            with open(snapshot_target_path, 'r', encoding='utf-8') as sf:
+                saved_snapshot = json.load(sf)
+            assert saved_snapshot.get("darwinex") == dx_sub_snapshot, "Saved darwinex block mismatch"
+
+            # Test 11: Darwinex-Journal-Telemetrie (source-Validierung & isolierte Speicherung)
+            dx_journal_csv = "id,account_name,symbol,status\nDX1,DARWINEX_ZERO,XAUUSD,OPEN\n"
+            for bad_source in ("unknown", 123):
+                bad_source_payload = json.dumps({
+                    "schema_version": 1,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "csv_content": dx_journal_csv,
+                    "source": bad_source
+                })
+                conn.request("POST", "/api/telemetry/journal", bad_source_payload, {"Content-Type": "application/json", "Authorization": "Bearer VALIDTOKEN_12345678901234567890123"})
+                r = conn.getresponse()
+                assert r.status == 400, f"Journal invalid source test ({bad_source!r}) failed (got {r.status})"
+                r.read()
+
+            dx_journal_payload = json.dumps({
+                "schema_version": 1,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "csv_content": dx_journal_csv,
+                "source": "darwinex"
+            })
+            conn.request("POST", "/api/telemetry/journal", dx_journal_payload, {"Content-Type": "application/json", "Authorization": "Bearer VALIDTOKEN_12345678901234567890123"})
+            r = conn.getresponse()
+            assert r.status == 200, f"Darwinex journal save test failed (got {r.status})"
+            r.read()
+            dx_journal_target_path = os.path.join(temp_dir, "netcup_darwinex_trade_journal.csv")
+            assert os.path.exists(dx_journal_target_path), "Darwinex journal file not saved"
+            with open(dx_journal_target_path, 'r', encoding='utf-8', newline='') as dxf:
+                assert dxf.read() == dx_journal_csv, "Darwinex journal content mismatch"
+            assert os.path.exists(journal_target_path), "Primary journal file missing after Darwinex save"
+            with open(journal_target_path, 'r', encoding='utf-8', newline='') as jf:
+                assert jf.read() == valid_csv_content, "Primary journal content altered by Darwinex save"
+
             logging.info("All self-tests passed successfully.")
             sys.exit(0)
         except Exception as e:

@@ -1050,6 +1050,9 @@ POINT_VALUES = {
     "QG": 2500.0, "NG=F": 2500.0,
     "MHG": 250.0, "HG=F": 250.0,
     "M6E": 12500.0, "6E=F": 12500.0, "6E": 12500.0,
+    "XAUUSD": 100.0,
+    "XTIUSD": 1000.0,
+    "NDX": 10.0,
     "Lot": 100000.0
 }
 
@@ -9071,7 +9074,24 @@ with tab_fleet:
     # 2. Strikte Netcup-Hoheit (Prop-Desks) & Hybride Privatkonten
     fleet_accounts = {}
     used_snap_keys = set()
-    snap_accs = snapshot.get("accounts", {}) if (snapshot_mode in ["LIVE", "STALE"] and isinstance(snapshot.get("accounts"), dict)) else {}
+    snap_accs = dict(snapshot.get("accounts", {})) if (snapshot_mode in ["LIVE", "STALE"] and isinstance(snapshot.get("accounts"), dict)) else {}
+    if snapshot_mode in ["LIVE", "STALE"] and isinstance(snapshot.get("darwinex"), dict) and "darwinex" not in snap_accs:
+        dwx_root = snapshot.get("darwinex")
+        if "account_id" in dwx_root:
+            snap_accs["darwinex"] = dwx_root
+        elif isinstance(dwx_root.get("accounts"), dict):
+            dwx_sub = dwx_root["accounts"]
+            if isinstance(dwx_sub.get("darwinex"), dict):
+                snap_accs["darwinex"] = dwx_sub["darwinex"]
+            else:
+                for dk, dv in dwx_sub.items():
+                    if isinstance(dv, dict) and (
+                        "darwinex" in str(dk).lower()
+                        or "darwinex" in str(dv.get("account_type", "")).lower()
+                        or "darwinex" in str(dv.get("account_name", "")).lower()
+                    ):
+                        snap_accs["darwinex"] = dv
+                        break
 
     if snapshot_mode in ["LIVE", "STALE"] and snap_accs:
         for s_k, s_a in snap_accs.items():
@@ -9090,6 +9110,9 @@ with tab_fleet:
             elif "apex" in cls_probe:
                 a_class = "apex"
                 def_currency = "USD"
+            elif "darwinex" in cls_probe:
+                a_class = "darwinex"
+                def_currency = "EUR"
             elif "ftmo" in cls_probe:
                 a_class = "ftmo"
                 def_currency = "EUR"
@@ -9107,6 +9130,8 @@ with tab_fleet:
                 def_daily, def_trail = 0.0, start_cap * 0.03
             elif a_class == "apex":
                 def_daily, def_trail = start_cap * 0.025, start_cap * 0.05
+            elif a_class == "darwinex":
+                def_daily, def_trail = 0.0, start_cap * 0.10
             else:
                 def_daily, def_trail = start_cap * 0.05, start_cap * 0.10
 
@@ -9115,7 +9140,7 @@ with tab_fleet:
                 raw_dl = s_a.get("daily_loss")
             if raw_dl is not None:
                 dl_parsed = _safe_float(raw_dl, def_daily)
-                daily_loss = 0.0 if (a_class == "eod_futures" and dl_parsed <= 0.0) else (dl_parsed if dl_parsed > 0.0 else def_daily)
+                daily_loss = 0.0 if (a_class in ("eod_futures", "darwinex") and dl_parsed <= 0.0) else (dl_parsed if dl_parsed > 0.0 else def_daily)
             else:
                 daily_loss = def_daily
 
@@ -9143,6 +9168,8 @@ with tab_fleet:
             hwm_val = _safe_float(s_a.get("high_watermark"), max(start_cap, equity_val))
             exec_mode_val = str(s_a.get("execution_mode", "")).strip() or "CO_PILOT"
             risk_gear_val = str(s_a.get("risk_gear", "")).strip() or "EVAL_TURBO"
+            raw_fixed_risk = _safe_float(s_a.get("fixed_risk_pct"), 0.0)
+            fixed_risk_pct_val = raw_fixed_risk if raw_fixed_risk > 0.0 else 0.50
             tks = s_a.get("tickers") if isinstance(s_a.get("tickers"), list) else (s_a.get("whitelist") if isinstance(s_a.get("whitelist"), list) else [])
 
             acc_id = f"snap_{s_k}"
@@ -9153,6 +9180,7 @@ with tab_fleet:
                 "broker_account_id": broker_acc_id,
                 "class": a_class,
                 "risk_gear": risk_gear_val,
+                "fixed_risk_pct": fixed_risk_pct_val,
                 "start_cap": start_cap,
                 "daily_loss": daily_loss,
                 "trail_dd": trail_dd,
@@ -9348,6 +9376,14 @@ with tab_fleet:
         except Exception:
             df_netcup_j = pd.DataFrame()
 
+    netcup_darwinex_journal_path = get_user_file("netcup_darwinex_trade_journal.csv")
+    df_darwinex_j = pd.DataFrame()
+    if os.path.exists(netcup_darwinex_journal_path):
+        try:
+            df_darwinex_j = pd.read_csv(netcup_darwinex_journal_path, encoding="utf-8-sig")
+        except Exception:
+            df_darwinex_j = pd.DataFrame()
+
     nc_rows_by_id = {}
     nc_open_rows = []
     df_nc_open = pd.DataFrame()
@@ -9358,16 +9394,16 @@ with tab_fleet:
             for r_idx, r in df_netcup_j.iterrows():
                 rid = _norm_id_str(r.get("id"))
                 if rid:
-                    nc_rows_by_id[rid] = (r_idx, r.to_dict())
+                    nc_rows_by_id[rid] = (("nc", r_idx), r.to_dict())
         if has_status_col:
             df_nc_open = df_netcup_j[df_netcup_j["status"].astype(str).str.upper() == "OPEN"]
             for r_idx, r in df_nc_open.iterrows():
                 r_dict = r.to_dict()
                 rid = _norm_id_str(r_dict.get("id")) if has_id_col else ""
                 if rid:
-                    nc_rows_by_id[rid] = (r_idx, r_dict)
+                    nc_rows_by_id[rid] = (("nc", r_idx), r_dict)
                 nc_open_rows.append((
-                    r_idx,
+                    ("nc", r_idx),
                     r_dict,
                     _norm_fleet_symbol(r_dict.get("symbol", "")),
                     str(r_dict.get("account_name", "")).strip().lower(),
@@ -9375,7 +9411,33 @@ with tab_fleet:
                     _normalize_pos_dir(r_dict.get("direction", "")),
                 ))
 
-    prop_ids = [aid for aid, fa in fleet_accounts.items() if fa["class"] in ["ftmo", "apex", "eod_futures"]]
+    df_dwx_open = pd.DataFrame()
+    if not df_darwinex_j.empty:
+        dwx_has_id_col = "id" in df_darwinex_j.columns
+        dwx_has_status_col = "status" in df_darwinex_j.columns
+        if dwx_has_id_col:
+            for r_idx, r in df_darwinex_j.iterrows():
+                rid = _norm_id_str(r.get("id"))
+                if rid and rid not in nc_rows_by_id:
+                    nc_rows_by_id[rid] = (("dwx", r_idx), r.to_dict())
+        if dwx_has_status_col:
+            df_dwx_open = df_darwinex_j[df_darwinex_j["status"].astype(str).str.upper() == "OPEN"]
+            for r_idx, r in df_dwx_open.iterrows():
+                r_dict = r.to_dict()
+                rid = _norm_id_str(r_dict.get("id")) if dwx_has_id_col else ""
+                if rid and rid not in nc_rows_by_id:
+                    nc_rows_by_id[rid] = (("dwx", r_idx), r_dict)
+                dwx_acc_id_l = (_norm_id_str(r_dict.get("broker_account_id")) or _norm_id_str(r_dict.get("account_id"))).lower()
+                nc_open_rows.append((
+                    ("dwx", r_idx),
+                    r_dict,
+                    _norm_fleet_symbol(r_dict.get("symbol", "")),
+                    str(r_dict.get("account_name", "")).strip().lower(),
+                    dwx_acc_id_l,
+                    _normalize_pos_dir(r_dict.get("direction", "")),
+                ))
+
+    prop_ids = [aid for aid, fa in fleet_accounts.items() if fa["class"] in ["ftmo", "apex", "eod_futures", "darwinex"]]
     snap_pos_prop_ids = []
     fallback_prop_ids = []
     for acc_id in prop_ids:
@@ -9423,6 +9485,7 @@ with tab_fleet:
                     acc_matches = (
                         (acc_name_l and r_acc_l == acc_name_l)
                         or (broker_id_l and (r_acc_l == broker_id_l or r_acc_id_l == broker_id_l))
+                        or (fa["class"] == "darwinex" and isinstance(r_idx, tuple) and r_idx[0] == "dwx")
                     )
                     if not acc_matches:
                         continue
@@ -9524,6 +9587,49 @@ with tab_fleet:
                 row_dict["planned_risk_eur"] = max(0.0, r_plan_risk) if r_plan_risk is not None else row_dict["current_risk_eur"]
                 open_trades_fleet[matched_acc_id].append(row_dict)
 
+    if not df_dwx_open.empty and fallback_prop_ids:
+        dwx_fallback_ids = [aid for aid in fallback_prop_ids if fleet_accounts[aid]["class"] == "darwinex"]
+        for _, r in df_dwx_open.iterrows():
+            j_acc = str(r.get("account_name", "")).strip()
+            j_acc_id = _norm_id_str(r.get("broker_account_id")) or _norm_id_str(r.get("account_id"))
+            matched_acc_id = None
+
+            for acc_id in dwx_fallback_ids:
+                fa = fleet_accounts[acc_id]
+                fa_name_l = fa["name"].strip().lower()
+                fa_bid_l = fa["broker_account_id"].strip().lower()
+                if (
+                    (j_acc and j_acc.lower() == fa_name_l)
+                    or (fa_bid_l and ((j_acc and j_acc.lower() == fa_bid_l) or (j_acc_id and j_acc_id.lower() == fa_bid_l)))
+                ):
+                    matched_acc_id = acc_id
+                    break
+
+            if not matched_acc_id and dwx_fallback_ids:
+                matched_acc_id = dwx_fallback_ids[0]
+
+            if matched_acc_id:
+                row_dict = r.to_dict()
+                row_sym = str(row_dict.get("symbol", "")).strip()
+                row_dir = _normalize_pos_dir(row_dict.get("direction", ""))
+                row_entry = _first_valid_float(row_dict, ("entry_price", "price_open", "avg_price", "open_price"), 0.0, require_positive=True)
+                row_sl = _first_valid_float(row_dict, ("current_sl", "sl_price", "sl", "stop_loss"), 0.0, require_positive=True)
+                row_qty = abs(_first_valid_float(row_dict, ("position_size", "qty", "volume", "quantity", "size"), 0.0, require_positive=False))
+                r_cur_risk = _parse_optional_float(row_dict.get("current_risk_eur"))
+                r_plan_risk = _parse_optional_float(row_dict.get("planned_risk_eur"))
+                if r_cur_risk is not None:
+                    cur_risk_val = max(0.0, r_cur_risk)
+                    plan_risk_val = max(0.0, r_plan_risk) if r_plan_risk is not None else cur_risk_val
+                elif r_plan_risk is not None and r_plan_risk > 0.0:
+                    cur_risk_val = r_plan_risk
+                    plan_risk_val = r_plan_risk
+                else:
+                    cur_risk_val = _calc_deterministic_risk_eur(row_sym, row_dir, row_entry, row_sl, row_qty, fx_usd_eur)
+                    plan_risk_val = max(0.0, r_plan_risk) if (r_plan_risk is not None and r_plan_risk > 0.0) else cur_risk_val
+                row_dict["current_risk_eur"] = float(cur_risk_val)
+                row_dict["planned_risk_eur"] = float(plan_risk_val)
+                open_trades_fleet[matched_acc_id].append(row_dict)
+
     df_j_local = load_trade_journal()
     if not df_j_local.empty and assigned_private_trades:
         for _, r in df_j_local.iterrows():
@@ -9596,7 +9702,7 @@ with tab_fleet:
 
         daily_ratio = max(0.0, fa["daily_buffer"] / fa["daily_loss"]) if fa["daily_loss"] > 0 else None
         dd_ratio = max(0.0, fa["max_dd_buffer"] / fa["trail_dd"]) if fa["trail_dd"] > 0 else 1.0
-        if fa["class"] == "eod_futures" or daily_ratio is None:
+        if fa["class"] in ("eod_futures", "darwinex") or daily_ratio is None:
             fa["effective_ratio"] = dd_ratio
         else:
             fa["effective_ratio"] = min(daily_ratio, dd_ratio)
@@ -9618,15 +9724,15 @@ with tab_fleet:
             if fa["effective_ratio"] >= 0.60: fa["zone"] = "GREEN"
             elif fa["effective_ratio"] >= 0.32: fa["zone"] = "YELLOW"
             else: fa["zone"] = "RED"
-        elif fa["class"] == "ftmo":
+        elif fa["class"] in ["ftmo", "darwinex"]:
             if fa["effective_ratio"] >= 0.60: fa["zone"] = "GREEN"
             elif fa["effective_ratio"] >= 0.30: fa["zone"] = "YELLOW"
             else: fa["zone"] = "RED"
         else:
             fa["zone"] = "PRIVATE"
 
-        if fa["class"] in ["apex", "eod_futures", "ftmo"]:
-            bottleneck_native = fa["max_dd_buffer"] if (fa["class"] == "eod_futures" or fa["daily_loss"] <= 0) else min(fa["daily_buffer"], fa["max_dd_buffer"])
+        if fa["class"] in ["apex", "eod_futures", "ftmo", "darwinex"]:
+            bottleneck_native = fa["max_dd_buffer"] if (fa["class"] in ("eod_futures", "darwinex") or fa["daily_loss"] <= 0) else min(fa["daily_buffer"], fa["max_dd_buffer"])
             if fa["currency"] == "USD":
                 total_fleet_buffer_eur += bottleneck_native * fx_usd_eur
             else:
@@ -9640,7 +9746,27 @@ with tab_fleet:
                 daily_pnl_ftmo_eur += fa["daily_pnl"]
                 realized_pnl_ftmo_eur += fa["realized_daily_pnl"]
                 unrealized_pnl_ftmo_eur += fa["unrealized_pnl"]
+            elif fa["class"] == "darwinex":
+                dwx_fx = fx_usd_eur if fa["currency"] == "USD" else 1.0
+                daily_pnl_ftmo_eur += fa["daily_pnl"] * dwx_fx
+                realized_pnl_ftmo_eur += fa["realized_daily_pnl"] * dwx_fx
+                unrealized_pnl_ftmo_eur += fa["unrealized_pnl"] * dwx_fx
 
+        detail_open_cnt = len(open_trades_fleet[acc_id])
+        if fa["class"] in ["apex", "eod_futures", "ftmo", "darwinex"] and fa.get("snapshot_mode") in ["LIVE", "STALE"]:
+            snap_d_cnt = fa.get("snap_data")
+            snap_cnt_raw = 0
+            if isinstance(snap_d_cnt, dict):
+                try:
+                    _opc_val = snap_d_cnt.get("open_positions_count", 0)
+                    snap_cnt_raw = max(0, int(float(_opc_val))) if (_opc_val is not None and not pd.isna(_opc_val)) else 0
+                except (TypeError, ValueError):
+                    snap_cnt_raw = 0
+            fa["snap_open_count"] = max(detail_open_cnt, snap_cnt_raw)
+        else:
+            fa["snap_open_count"] = detail_open_cnt
+
+        _usd_fx_pairs = {"EURUSD", "GBPUSD", "USDJPY", "USDCAD", "USDCHF", "AUDUSD", "NZDUSD"}
         for t_open in open_trades_fleet[acc_id]:
             t_cur_risk = _parse_optional_float(t_open.get("current_risk_eur"))
             if t_cur_risk is not None:
@@ -9648,8 +9774,14 @@ with tab_fleet:
             else:
                 t_plan_risk = _parse_optional_float(t_open.get("planned_risk_eur"))
                 total_active_risk_eur += max(0.0, t_plan_risk) if t_plan_risk is not None else 0.0
-            if fa["class"] == "ftmo" and "USD" in str(t_open.get("symbol", "")).upper():
+            if fa["class"] in ["ftmo", "darwinex"] and _norm_fleet_symbol(t_open.get("symbol", "")) in _usd_fx_pairs:
                 usd_cluster_open_count += 1
+
+        if fa["class"] == "darwinex" and fa["snap_open_count"] > detail_open_cnt:
+            missing_dwx_cnt = fa["snap_open_count"] - detail_open_cnt
+            dwx_pos_risk_native = fa["start_cap"] * (_safe_float(fa.get("fixed_risk_pct"), 0.50) / 100.0)
+            dwx_pos_risk_eur = dwx_pos_risk_native * fx_usd_eur if fa.get("currency") == "USD" else dwx_pos_risk_native
+            total_active_risk_eur += missing_dwx_cnt * max(0.0, dwx_pos_risk_eur)
 
     st.markdown("### 🚀 Multi-Account Flotten-Cockpit")
     kill_switch = snapshot.get("kill_switch_active", False) if snapshot_mode in ["LIVE", "STALE"] else False
@@ -9673,7 +9805,7 @@ with tab_fleet:
 
     c1, c2, c3, c4 = st.columns(4)
 
-    prop_accs = [fa for fa in fleet_accounts.values() if fa["class"] in ["apex", "eod_futures", "ftmo"]]
+    prop_accs = [fa for fa in fleet_accounts.values() if fa["class"] in ["apex", "eod_futures", "ftmo", "darwinex"]]
     red_count = sum(1 for fa in prop_accs if fa["zone"] == "RED")
     yellow_count = sum(1 for fa in prop_accs if fa["zone"] == "YELLOW")
     green_count = sum(1 for fa in prop_accs if fa["zone"] == "GREEN")
@@ -9703,27 +9835,28 @@ with tab_fleet:
 
     c1.metric("Flotten-Gesundheit", health_label, delta_health, delta_color="off")
 
-    total_open_count = sum(len(txs) for txs in open_trades_fleet.values())
-    ftmo_open = sum(len(open_trades_fleet[aid]) for aid, fa in fleet_accounts.items() if fa["class"] == "ftmo")
-    apex_open = sum(len(open_trades_fleet[aid]) for aid, fa in fleet_accounts.items() if fa["class"] in ["apex", "eod_futures"])
+    total_open_count = sum(max(len(open_trades_fleet[aid]), int(fa.get("snap_open_count", 0))) for aid, fa in fleet_accounts.items())
+    ftmo_open = sum(max(len(open_trades_fleet[aid]), int(fa.get("snap_open_count", 0))) for aid, fa in fleet_accounts.items() if fa["class"] == "ftmo")
+    darwinex_open = sum(max(len(open_trades_fleet[aid]), int(fa.get("snap_open_count", 0))) for aid, fa in fleet_accounts.items() if fa["class"] == "darwinex")
+    apex_open = sum(max(len(open_trades_fleet[aid]), int(fa.get("snap_open_count", 0))) for aid, fa in fleet_accounts.items() if fa["class"] in ["apex", "eod_futures"])
     priv_open = sum(len(open_trades_fleet[aid]) for aid, fa in fleet_accounts.items() if fa["class"] == "private")
     usd_cluster_lbl = "🟡 USD-Cluster Belegt (1/1)" if usd_cluster_open_count >= 1 else "🟢 USD-Cluster Frei (0/1)"
 
-    c2.metric("Offene Positionen", f"{total_open_count}", f"FTMO: {ftmo_open} | Futures: {apex_open} | Privat: {priv_open} | {usd_cluster_lbl}", delta_color="off")
+    c2.metric("Offene Positionen", f"{total_open_count}", f"FTMO: {ftmo_open} | Darwinex: {darwinex_open} | Futures: {apex_open} | Privat: {priv_open} | {usd_cluster_lbl}", delta_color="off")
 
     util_pct = (total_active_risk_eur / total_fleet_buffer_eur * 100) if total_fleet_buffer_eur > 0 else 0.0
     c3.metric("Aktives Restrisiko (€)", f"{total_active_risk_eur:,.2f} €", f"Auslastung: {util_pct:.1f} % (von {total_fleet_buffer_eur:,.2f} €)", delta_color="inverse" if util_pct > 80 else "off")
 
-    c4.metric("Tages-PnL (Währungsgetrennt)", f"FTMO: {daily_pnl_ftmo_eur:+,.2f} €", f"Futures: {daily_pnl_apex_usd:+,.2f} $", delta_color="normal")
+    c4.metric("Tages-PnL (Währungsgetrennt)", f"EUR-Desks: {daily_pnl_ftmo_eur:+,.2f} €", f"Futures: {daily_pnl_apex_usd:+,.2f} $", delta_color="normal")
     c4.caption(
-        f"Realisiert: FTMO {realized_pnl_ftmo_eur:+,.2f} € | Futures {realized_pnl_futures_usd:+,.2f} $  \n"
-        f"Offen / Buch: FTMO {unrealized_pnl_ftmo_eur:+,.2f} € | Futures {unrealized_pnl_futures_usd:+,.2f} $"
+        f"Realisiert: EUR-Desks {realized_pnl_ftmo_eur:+,.2f} € | Futures {realized_pnl_futures_usd:+,.2f} $  \n"
+        f"Offen / Buch: EUR-Desks {unrealized_pnl_ftmo_eur:+,.2f} € | Futures {unrealized_pnl_futures_usd:+,.2f} $"
     )
     
     st.markdown("---")
     st.subheader("⚖️ RESONO Puffer-Parität")
     
-    ftmo_accs = [fa for fa in prop_accs if fa["class"] == "ftmo"]
+    ftmo_accs = [fa for fa in prop_accs if fa["class"] in ["ftmo", "darwinex"]]
     apex_accs = [fa for fa in prop_accs if fa["class"] in ["apex", "eod_futures"]]
     
     if prop_accs:
@@ -9744,14 +9877,22 @@ with tab_fleet:
                     if fa["is_frozen"]
                     else f"Trailing-DD: 🔓 Trailing (KO-Floor: {fa['ko_floor']:,.2f} {fa['currency']})"
                 )
+            elif fa["class"] == "darwinex":
+                dwx_risk_str = f"{_safe_float(fa.get('fixed_risk_pct'), 0.50):.2f}".replace(".", ",")
+                freeze_line = f"Max-DD-Schwelle: 10 % (Konst. D-Score-Risiko: {dwx_risk_str} %)"
             else:
                 freeze_line = "Trailing-DD: 🔓 Trailing (Statisch)"
+            daily_line = (
+                "Tageslimit: Kein Intraday-Limit"
+                if fa["class"] == "darwinex"
+                else f"Tagespuffer: {fa['daily_buffer']:,.2f} {fa['currency']}"
+            )
             surplus_line = f"<br>Puffer-Überschuss: +{surplus_pct:.1f} %" if surplus_pct > 0 else ""
             return (
                 f"<b>{fa['name']}</b>"
                 f"<br>Effektiv: {total_pct:.1f} %"
                 f"{surplus_line}"
-                f"<br>Tagespuffer: {fa['daily_buffer']:,.2f} {fa['currency']}"
+                f"<br>{daily_line}"
                 f"<br>Max DD Puffer: {fa['max_dd_buffer']:,.2f} {fa['currency']}"
                 f"<br>{freeze_line}"
                 f"<br>Zone: {fa['zone']}"
@@ -9866,7 +10007,7 @@ with tab_fleet:
             margin=dict(l=10, r=10, t=45, b=30),
             showlegend=False,
             annotations=[
-                dict(x=-60, y=1.14, xref="x", yref="paper", text="⬅️ FTMO / Forex (Links)", showarrow=False, font=dict(color="#E2E8F0", size=14)),
+                dict(x=-60, y=1.14, xref="x", yref="paper", text="⬅️ FTMO & Darwinex / MT5 (Links)", showarrow=False, font=dict(color="#E2E8F0", size=14)),
                 dict(x=60, y=1.14, xref="x", yref="paper", text="Futures-Desks (Rechts) ➡️", showarrow=False, font=dict(color="#E2E8F0", size=14))
             ]
         )
@@ -9901,18 +10042,28 @@ with tab_fleet:
         else:
             conn_icon = "📁 Fallback"
         
-        with st.expander(f"{fa['name']} ({fa['broker_account_id'] or 'Keine ID'}) | {zone_icon} | {conn_icon}", expanded=False):
+        is_dwx_exp = (fa["class"] == "darwinex")
+        dwx_risk_str = f"{_safe_float(fa.get('fixed_risk_pct'), 0.50):.2f}".replace(".", ",")
+        exp_name = fa["name"]
+        if is_dwx_exp and "(autark)" not in str(exp_name).lower():
+            exp_name = f"{exp_name} (Autark)"
+        with st.expander(f"{exp_name} ({fa['broker_account_id'] or 'Keine ID'}) | {zone_icon} | {conn_icon}", expanded=False):
             st.markdown(f"**Modus:** `{fa['execution_mode']}` | **Whitelist:** `{', '.join(fa['tickers']) if fa['tickers'] else 'Keine'}`")
             
-            is_eod_exp = (fa["class"] == "eod_futures" or fa["daily_loss"] <= 0)
+            is_eod_exp = (fa["class"] == "eod_futures" or is_dwx_exp or fa["daily_loss"] <= 0)
             bottleneck = fa['max_dd_buffer'] if is_eod_exp else min(fa['daily_buffer'], fa['max_dd_buffer'])
             
             mc1, mc2 = st.columns(2)
-            mc1.metric("Live-Equity", f"{fa['equity']:,.2f} {fa['currency']}", f"Start: {fa['start_cap']:,.2f} {fa['currency']}", delta_color="off")
+            if is_dwx_exp:
+                mc1.metric("Live-Equity", f"{fa['equity']:,.2f} {fa['currency']}", f"Balance: {fa['balance']:,.2f} {fa['currency']} | Start: {fa['start_cap']:,.2f} {fa['currency']}", delta_color="off")
+            else:
+                mc1.metric("Live-Equity", f"{fa['equity']:,.2f} {fa['currency']}", f"Start: {fa['start_cap']:,.2f} {fa['currency']}", delta_color="off")
             mc2.metric("Aktiver Flaschenhals-Puffer", f"{bottleneck:,.2f} {fa['currency']}", f"Tages-PnL: {fa['daily_pnl']:+,.2f} {fa['currency']}", delta_color="off")
             
             mc3, mc4 = st.columns(2)
-            if is_eod_exp:
+            if is_dwx_exp:
+                mc3.metric("Tages-Limit", "Kein Intraday-Limit", f"Konst. Risiko: {dwx_risk_str} % (D-Score)", delta_color="off")
+            elif is_eod_exp:
                 mc3.metric("Tages-Puffer", "Kein Intraday-Limit", "EOD-Drawdown-Regel (0 $ Daily)", delta_color="off")
             else:
                 mc3.metric("Tages-Puffer", f"{fa['daily_buffer']:,.2f} {fa['currency']}", f"Limit: {fa['daily_loss']:,.2f} {fa['currency']}", delta_color="off")
@@ -9923,6 +10074,11 @@ with tab_fleet:
                 f"📊 **Realisiert (Heute):** {realized_acc_pnl:+,.2f} {fa['currency']} | "
                 f"🔄 **Offen / Buch:** {unrealized_acc_pnl:+,.2f} {fa['currency']}"
             )
+            if is_dwx_exp:
+                st.caption(
+                    f"🎯 **D-Score-Profil:** Konst. Risiko {dwx_risk_str} % pro Trade | "
+                    f"Max. 3 gleichzeitige Positionen | 6-Edge-Matrix: USDJPY, GBPUSD, EURUSD, XAUUSD, XTIUSD, NDX"
+                )
             
             if fa["class"] in ["apex", "eod_futures"]:
                 hwm = fa["high_watermark"]
@@ -9954,12 +10110,20 @@ with tab_fleet:
                     })
                 st.dataframe(pd.DataFrame(tx_data), hide_index=True, use_container_width=True)
             else:
-                st.caption("⚪ Konto flat (0 offene Positionen)")
+                snap_open_cnt = int(fa.get("snap_open_count", 0) or 0)
+                if snap_open_cnt > 0:
+                    pos_word = "offene Position" if snap_open_cnt == 1 else "offene Positionen"
+                    if is_dwx_exp:
+                        st.caption(f"⏳ {snap_open_cnt} aktive {pos_word} auf MT5 Darwinex — warte auf nächsten Journal-Sync")
+                    else:
+                        st.caption(f"⏳ {snap_open_cnt} aktive {pos_word} am Broker — warte auf nächsten Journal-Sync")
+                else:
+                    st.caption("⚪ Konto flat (0 offene Positionen)")
 
     with c_det_l:
-        st.markdown("### 🌍 FTMO / Forex-Desks")
+        st.markdown("### 🌍 FTMO & Darwinex (MT5-Desks)")
         if not ftmo_accs:
-            st.caption("Noch kein Live-Snapshot vom Netcup-Host." if snapshot_mode == "FALLBACK" else "Keine FTMO-Konten im Snapshot.")
+            st.caption("Noch kein Live-Snapshot vom Netcup-Host." if snapshot_mode == "FALLBACK" else "Keine FTMO-/Darwinex-Konten im Snapshot.")
         for fa in ftmo_accs:
             render_account_expander(fa, open_trades_fleet[fa["id"]])
             
@@ -9972,13 +10136,17 @@ with tab_fleet:
 
     st.markdown("---")
     with st.expander("📚 Netcup Kontohistorie (Prop-Desks)", expanded=False):
-        nc_hist_path = get_user_file("netcup_trade_journal.csv")
-        df_nc_raw = pd.DataFrame()
-        if os.path.exists(nc_hist_path):
-            try:
-                df_nc_raw = pd.read_csv(nc_hist_path)
-            except Exception:
-                df_nc_raw = pd.DataFrame()
+        nc_hist_dfs = []
+        for nc_hist_fname in ("netcup_trade_journal.csv", "netcup_darwinex_trade_journal.csv"):
+            nc_hist_path = get_user_file(nc_hist_fname)
+            if os.path.exists(nc_hist_path):
+                try:
+                    df_part = pd.read_csv(nc_hist_path, encoding="utf-8-sig")
+                    if not df_part.empty:
+                        nc_hist_dfs.append(df_part)
+                except Exception:
+                    pass
+        df_nc_raw = pd.concat(nc_hist_dfs, ignore_index=True) if nc_hist_dfs else pd.DataFrame()
 
         df_nc_closed = pd.DataFrame()
         if not df_nc_raw.empty and "status" in df_nc_raw.columns:
