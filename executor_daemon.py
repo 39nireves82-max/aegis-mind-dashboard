@@ -306,6 +306,24 @@ class TelegramReporter:
     """Asynchrones 4-Stufen-Telegram-Meldenetz (HTML)."""
     DAEMON_PREFIX = f"⚙️ <b>[INVARIX EXECUTION DAEMON | {NODE_ORIGIN}]</b>\n"
 
+    @staticmethod
+    def resolve_provider_tag(*hints: str) -> str:
+        blob = " ".join(str(h or "").strip().lower() for h in hints if h is not None)
+        if "darwinex" in blob:
+            return "[DARWINEX]"
+        if "ftmo" in blob:
+            return "[FTMO]"
+        if any(kw in blob for kw in ("eod_futures", "eod futures", "eod-futures", "mffu", "tradeify")):
+            return "[MFFU EOD]"
+        if "apex" in blob:
+            return "[APEX]"
+        return "[INVARIX]"
+
+    @classmethod
+    def build_daemon_prefix(cls, *hints: str) -> str:
+        provider_tag = cls.resolve_provider_tag(*hints)
+        return f"⚙️ <b>{provider_tag} [INVARIX EXECUTION DAEMON | {NODE_ORIGIN}]</b>\n"
+
     def __init__(self, token: str, chat_id: str):
         self.token = token
         self.chat_id = chat_id
@@ -397,22 +415,27 @@ class TelegramReporter:
             return False
 
     async def report_step_1_signal(self, symbol: str, direction: str, resono_status: str, account_type: str):
-        msg = f"{self.DAEMON_PREFIX}🔍 <b>Stufe 1: Signal & Risiko-Check</b>\nTicker: {symbol} | {direction}\nKonto: {account_type}\nRESONO: <code>{resono_status}</code>"
+        prefix = self.build_daemon_prefix(account_type)
+        msg = f"{prefix}🔍 <b>Stufe 1: Signal & Risiko-Check</b>\nTicker: {symbol} | {direction}\nKonto: {account_type}\nRESONO: <code>{resono_status}</code>"
         await self.send_message(msg)
 
     async def report_step_2_order(self, account_id: str, symbol: str, qty: float, entry: float, sl: float, tp: float):
-        msg = f"{self.DAEMON_PREFIX}⚡ <b>Stufe 2: Order Platziert</b>\nKonto: {account_id}\nAsset: {symbol} | Qty: {qty}\nEntry: {entry} | SL: {sl} | TP: {tp}"
+        prefix = self.build_daemon_prefix(account_id)
+        msg = f"{prefix}⚡ <b>Stufe 2: Order Platziert</b>\nKonto: {account_id}\nAsset: {symbol} | Qty: {qty}\nEntry: {entry} | SL: {sl} | TP: {tp}"
         await self.send_message(msg)
 
     async def report_step_3_ghost(self, account_id: str, order_id: str):
-        msg = f"{self.DAEMON_PREFIX}🧹 <b>Stufe 3: Ghost-Order Säuberung</b>\nKonto: {account_id}\nVerwaiste OCO-Order storniert: <code>{order_id}</code>"
+        prefix = self.build_daemon_prefix(account_id)
+        msg = f"{prefix}🧹 <b>Stufe 3: Ghost-Order Säuberung</b>\nKonto: {account_id}\nVerwaiste OCO-Order storniert: <code>{order_id}</code>"
         await self.send_message(msg)
 
     async def report_step_4_alert(self, alert_msg: str):
-        msg = f"{self.DAEMON_PREFIX}🚨 <b>Stufe 4: SYSTEM-ALARM / KILL SWITCH</b>\n{alert_msg}"
+        prefix = self.build_daemon_prefix(alert_msg)
+        msg = f"{prefix}🚨 <b>Stufe 4: SYSTEM-ALARM / KILL SWITCH</b>\n{alert_msg}"
         await self.send_message(msg)
 
     async def report_step_2b_trailing(self, account_id: str, symbol: str, old_sl: float, new_sl: float, current_risk_eur: float, currency_symbol: str = "€", position_scope: str = ""):
+        prefix = self.build_daemon_prefix(account_id)
         curr = str(currency_symbol or "€").strip() or "€"
         if float(current_risk_eur) <= 0.0:
             risk_str = f"0.00 {curr} (Risk-Free)"
@@ -421,7 +444,7 @@ class TelegramReporter:
 
         scope_clean = str(position_scope or "").strip()
         scope_line = f"\nPosition: <b>{html.escape(scope_clean)}</b>" if scope_clean else ""
-        msg = f"{self.DAEMON_PREFIX}🎯 <b>Stufe 2b: Trailing-Stop Modifiziert</b>\nKonto: <code>{account_id}</code>\nAsset: <code>{symbol}</code>{scope_line}\nStop: <code>{old_sl}</code> ➔ <b>{new_sl}</b>\nRestrisiko: <b>{risk_str}</b>"
+        msg = f"{prefix}🎯 <b>Stufe 2b: Trailing-Stop Modifiziert</b>\nKonto: <code>{account_id}</code>\nAsset: <code>{symbol}</code>{scope_line}\nStop: <code>{old_sl}</code> ➔ <b>{new_sl}</b>\nRestrisiko: <b>{risk_str}</b>"
         await self.send_message(msg)
 
     async def report_step_2c_scale_out(
@@ -436,6 +459,7 @@ class TelegramReporter:
         runner_risk_eur: float,
         currency_symbol: str = "€"
     ):
+        prefix = self.build_daemon_prefix(account_id)
         curr = str(currency_symbol or "€").strip() or "€"
         if float(runner_risk_eur) <= 0.0:
             risk_str = f"0.00 {curr} (Risk-Free)"
@@ -455,7 +479,7 @@ class TelegramReporter:
         sold_str = _fmt_qty(sold_qty)
         runner_str = _fmt_qty(runner_qty)
         msg = (
-            f"{self.DAEMON_PREFIX}⚖️ <b>Stufe 2c: Teilverkauf (Scale-Out) &amp; Net-BE</b>\n"
+            f"{prefix}⚖️ <b>Stufe 2c: Teilverkauf (Scale-Out) &amp; Net-BE</b>\n"
             f"• Konto: <code>{html.escape(str(account_id))}</code>\n"
             f"• Asset: <code>{html.escape(str(symbol))}</code>\n"
             f"• Teilverkauf: <b>{html.escape(sold_str)}</b> @ <b>{exit_price}</b>\n"
@@ -467,20 +491,23 @@ class TelegramReporter:
         await self.send_message(msg)
 
     async def report_step_flatten(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, position_scope: str = ""):
+        prefix = self.build_daemon_prefix(account_id)
         scope_clean = str(position_scope or "").strip()
         scope_line = f"\n• Position: <b>{html.escape(scope_clean)}</b>" if scope_clean else ""
-        msg = f"{self.DAEMON_PREFIX}🛑 <b>HARD-FLATTEN VOLLZOGEN</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>{scope_line}\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>"
+        msg = f"{prefix}🛑 <b>HARD-FLATTEN VOLLZOGEN</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>{scope_line}\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>"
         await self.send_message(msg)
 
     async def report_step_3_broker_exit(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, currency_symbol: str = "€", position_scope: str = ""):
+        prefix = self.build_daemon_prefix(account_id)
         curr = str(currency_symbol or "€").strip() or "€"
         scope_clean = str(position_scope or "").strip()
         scope_line = f"\n• Position: <b>{html.escape(scope_clean)}</b>" if scope_clean else ""
-        msg = f"{self.DAEMON_PREFIX}🎯 <b>Stufe 3: Broker-Sync (SL/TP Ausstieg)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>{scope_line}\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>\n• Restrisiko: <b>0.00 {curr} (Geschlossen)</b>"
+        msg = f"{prefix}🎯 <b>Stufe 3: Broker-Sync (SL/TP Ausstieg)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>{scope_line}\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>\n• Restrisiko: <b>0.00 {curr} (Geschlossen)</b>"
         await self.send_message(msg)
 
     async def report_signal_rejected(self, account_id: str, symbol: str, reason: str, detail: str = ""):
-        msg = f"{self.DAEMON_PREFIX}⚠️ <b>Signal abgewiesen (04_rejected)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>\n• Grund: <b>{reason}</b>\n• Detail: <i>{detail}</i>"
+        prefix = self.build_daemon_prefix(account_id)
+        msg = f"{prefix}⚠️ <b>Signal abgewiesen (04_rejected)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>\n• Grund: <b>{reason}</b>\n• Detail: <i>{detail}</i>"
         await self.send_message(msg)
 
 
@@ -3300,8 +3327,10 @@ class ExecutorDaemon:
         return raw_mode
 
     async def _send_semi_auto_approval_prompt(self, signal_payload: dict, approval_id: str, expires_at_ts: float) -> dict | None:
+        account_type = str(signal_payload.get("account_type") or "").strip()
         account_id = str(signal_payload.get("account_id") or signal_payload.get("account") or "UNKNOWN").strip()
         account_name = str(signal_payload.get("account_name") or account_id).strip()
+        provider_tag = TelegramReporter.resolve_provider_tag(account_type, account_name, account_id)
         symbol = str(signal_payload.get("symbol") or signal_payload.get("instrument") or "UNKNOWN").strip()
         direction = str(signal_payload.get("direction", "LONG")).strip().upper()
         setup_type = str(signal_payload.get("setup_type", "SETUP_B")).strip()
@@ -3325,7 +3354,7 @@ class ExecutorDaemon:
         exp_str = f"{exp_dt_local.strftime('%H:%M:%S')} Lokal ({exp_dt_utc.strftime('%H:%M:%S')} UTC)"
 
         msg = (
-            f"🟡 <b>[SEMI-AUTO FREIGABE ERFORDERLICH]</b>\n"
+            f"🟡 <b>{provider_tag} [SEMI-AUTO FREIGABE ERFORDERLICH]</b>\n"
             f"• Konto: <b>{html.escape(account_name)}</b> (<code>{html.escape(account_id)}</code>)\n"
             f"• Asset: <code>{html.escape(symbol)}</code> | <b>{html.escape(direction)}</b> ({html.escape(setup_type)}, Score: {html.escape(str(score))}/100)\n"
             f"• Trigger-Kurs: <b>{entry}</b>{limit_part}\n"
@@ -3605,7 +3634,7 @@ class ExecutorDaemon:
                                     logging.error(f"Kill-Switch-Watcher [{EXECUTOR_USER}]: Fehler beim Schließen offener Journal-Trades: {j_err}")
 
                             report = (
-                                f"🚨 <b>NOTAUS VOLLZOGEN ({html.escape(str(EXECUTOR_USER))})</b>\n"
+                                f"🚨 <b>[DARWINEX] NOTAUS VOLLZOGEN ({html.escape(str(EXECUTOR_USER))})</b>\n"
                                 f"Sperrdatei: <code>{html.escape(str(KILL_SWITCH_PATH.name))}</code> AKTIV\n"
                                 f"MT5 Darwinex Flatten: {html.escape(mt5_res_str)}\n"
                                 f"Journal: {closed_count} offene Trades als CLOSED markiert.\n\n"
@@ -6901,35 +6930,43 @@ class ExecutorDaemon:
 
         # 1c. Zusätzlicher Darwinex-Snapshot-Block auf "admin"
         darwinex_autark_info = ""
+        dwx_fresh_snap_data = None
+        dwx_fresh_acc_snap = None
         if EXECUTOR_USER == "admin" and not is_darwinex_daemon:
             dwx_snap_path = script_dir / "users" / "admin_darwinex" / "fleet_snapshot.json"
             if dwx_snap_path.exists():
                 try:
                     with open(dwx_snap_path, 'r', encoding='utf-8') as f:
                         dwx_snap_data = json.load(f)
-                    dwx_ts_str = dwx_snap_data.get("updated_at") or dwx_snap_data.get("timestamp")
-                    if dwx_ts_str:
-                        dwx_dt = datetime.fromisoformat(str(dwx_ts_str).replace("Z", "+00:00"))
-                        if dwx_dt.tzinfo is None:
-                            dwx_dt = dwx_dt.replace(tzinfo=timezone.utc)
-                        dwx_age = (datetime.now(timezone.utc) - dwx_dt).total_seconds()
-                        if dwx_age <= 180.0:
-                            dwx_acc_snap = (dwx_snap_data.get("accounts") or {}).get("darwinex")
-                            if isinstance(dwx_acc_snap, dict) and dwx_acc_snap:
-                                s_name = str(dwx_acc_snap.get("account_name") or "Darwinex").strip()
-                                s_id = str(dwx_acc_snap.get("account_id") or "").strip()
-                                s_curr = str(dwx_acc_snap.get("currency") or "EUR").strip() or "EUR"
-                                s_eq = float(dwx_acc_snap.get("equity", 0.0) or 0.0)
-                                s_dpnl = float(dwx_acc_snap.get("daily_pnl", 0.0) or 0.0)
-                                s_mdbuf = float(dwx_acc_snap.get("max_dd_buffer", 0.0) or 0.0)
-                                id_part = f" (<code>{html.escape(s_id)}</code>)" if (s_id and s_id.lower() not in s_name.lower()) else ""
-                                darwinex_autark_info = (
-                                    f"🦅 <b>Darwinex (Autark)</b>\n"
-                                    f"Konto: {html.escape(s_name)}{id_part}\n"
-                                    f"Equity: {s_eq:,.2f} {html.escape(s_curr)}\n"
-                                    f"Tages-PnL: {s_dpnl:,.2f} {html.escape(s_curr)}\n"
-                                    f"Max-DD Puffer: <b>{s_mdbuf:,.2f} {html.escape(s_curr)}</b>\n"
-                                )
+                    if isinstance(dwx_snap_data, dict):
+                        dwx_ts_str = dwx_snap_data.get("updated_at") or dwx_snap_data.get("timestamp")
+                        if dwx_ts_str:
+                            dwx_ts_clean = str(dwx_ts_str).strip()
+                            if dwx_ts_clean.endswith(("Z", "z")):
+                                dwx_ts_clean = dwx_ts_clean[:-1] + "+00:00"
+                            dwx_dt = datetime.fromisoformat(dwx_ts_clean)
+                            if dwx_dt.tzinfo is None:
+                                dwx_dt = dwx_dt.replace(tzinfo=timezone.utc)
+                            dwx_age = (datetime.now(timezone.utc) - dwx_dt).total_seconds()
+                            if dwx_age <= 180.0:
+                                dwx_fresh_snap_data = dwx_snap_data
+                                dwx_acc_snap = (dwx_snap_data.get("accounts") or {}).get("darwinex")
+                                if isinstance(dwx_acc_snap, dict) and dwx_acc_snap:
+                                    dwx_fresh_acc_snap = dwx_acc_snap
+                                    s_name = str(dwx_acc_snap.get("account_name") or "Darwinex").strip()
+                                    s_id = str(dwx_acc_snap.get("account_id") or "").strip()
+                                    s_curr = str(dwx_acc_snap.get("currency") or "EUR").strip() or "EUR"
+                                    s_eq = float(dwx_acc_snap.get("equity", 0.0) or 0.0)
+                                    s_dpnl = float(dwx_acc_snap.get("daily_pnl", 0.0) or 0.0)
+                                    s_mdbuf = float(dwx_acc_snap.get("max_dd_buffer", 0.0) or 0.0)
+                                    id_part = f" (<code>{html.escape(s_id)}</code>)" if (s_id and s_id.lower() not in s_name.lower()) else ""
+                                    darwinex_autark_info = (
+                                        f"🦅 <b>Darwinex (Autark)</b>\n"
+                                        f"Konto: {html.escape(s_name)}{id_part}\n"
+                                        f"Equity: {s_eq:,.2f} {html.escape(s_curr)}\n"
+                                        f"Tages-PnL: {s_dpnl:,.2f} {html.escape(s_curr)}\n"
+                                        f"Max-DD Puffer: <b>{s_mdbuf:,.2f} {html.escape(s_curr)}</b>\n"
+                                    )
                 except Exception as e:
                     logging.warning(f"Konnte Darwinex-Autark-Snapshot für /fleet nicht lesen: {e}")
 
@@ -6956,6 +6993,8 @@ class ExecutorDaemon:
         trades_lines = []
         total_risk_eur = 0.0
         total_risk_usd = 0.0
+        ftmo_risk_eur = 0.0
+        darwinex_risk_eur = 0.0
         matched_journal_indices: set[int] = set()
 
         def _fmt_price_fleet(px: float, norm_sym: str, is_mt5_pos: bool) -> str:
@@ -7114,6 +7153,10 @@ class ExecutorDaemon:
                         total_risk_usd += pos_risk
                     else:
                         total_risk_eur += pos_risk
+                        if pos_is_dwx:
+                            darwinex_risk_eur += pos_risk
+                        else:
+                            ftmo_risk_eur += pos_risk
                     risk_str = f"0.00 {curr_sym} (Risk-Free)" if pos_risk <= 0.0 else f"{pos_risk:.2f} {curr_sym}"
                 else:
                     risk_str = "n/a"
@@ -7244,6 +7287,7 @@ class ExecutorDaemon:
                         total_risk_usd += pos_risk
                     else:
                         total_risk_eur += pos_risk
+                        ftmo_risk_eur += pos_risk
                     risk_str = f"0.00 {curr_sym} (Risk-Free)" if pos_risk <= 0.0 else f"{pos_risk:.2f} {curr_sym}"
                 else:
                     risk_str = "n/a"
@@ -7313,10 +7357,148 @@ class ExecutorDaemon:
                     total_risk_usd += r_eur
                 else:
                     total_risk_eur += r_eur
+                    if t_is_dwx:
+                        darwinex_risk_eur += r_eur
+                    else:
+                        ftmo_risk_eur += r_eur
                 trades_lines.append(
                     f"• <code>{html.escape(t_sym_raw)}</code> ({html.escape(t_dir)}) auf <code>{html.escape(acc_display)}</code>\n"
                     f"  Position: <b>{html.escape(scope_text)}</b> | SL: {html.escape(c_sl)} | Risk: <b>{r_eur:.2f} {t_curr_sym}</b> <i>(Offline-Journal)</i>"
                 )
+
+        # 2d. Offene Darwinex-Positionen (Gleis 2, streng lesend aus users/admin_darwinex)
+        if EXECUTOR_USER == "admin" and not is_darwinex_daemon:
+            dwx_journal_path = script_dir / "users" / "admin_darwinex" / "trade_journal.csv"
+            dwx_all_rows = []
+            dwx_open_trades = []
+            if dwx_journal_path.exists():
+                with JournalLock(dwx_journal_path):
+                    try:
+                        with open(dwx_journal_path, 'r', encoding='utf-8-sig') as f:
+                            reader = csv.reader(f)
+                            dwx_raw_rows = list(reader)
+                        if dwx_raw_rows:
+                            dwx_header = dwx_raw_rows[0]
+                            dwx_all_rows = [
+                                dict(zip(dwx_header, line))
+                                for line in dwx_raw_rows[1:]
+                                if len(line) == len(dwx_header)
+                            ]
+                            dwx_open_trades = [
+                                r for r in dwx_all_rows
+                                if str(r.get("status", "")).strip().upper() == "OPEN"
+                            ]
+                    except Exception as e:
+                        logging.error(f"Fehler beim Lesen des Darwinex-Journals für /fleet: {e}")
+
+            dwx_has_fresh_snap = isinstance(dwx_fresh_snap_data, dict)
+            dwx_live_prices = dwx_fresh_snap_data.get("live_prices", {}) if dwx_has_fresh_snap else {}
+            if not isinstance(dwx_live_prices, dict):
+                dwx_live_prices = {}
+
+            for dwx_row in dwx_open_trades:
+                dwx_sym_raw = str(dwx_row.get("symbol", "")).strip()
+                dwx_norm_sym = _normalize_darwinex_symbol(dwx_sym_raw) or dwx_sym_raw.upper().split()[0].replace("=X", "")
+
+                dwx_dir_raw = str(dwx_row.get("direction", "")).strip().upper()
+                if dwx_dir_raw in ("LONG", "BUY"):
+                    dwx_dir = "LONG"
+                elif dwx_dir_raw in ("SHORT", "SELL"):
+                    dwx_dir = "SHORT"
+                else:
+                    dwx_dir = dwx_dir_raw or "LONG"
+                dwx_is_long = (dwx_dir == "LONG")
+
+                dwx_acc_raw = str(dwx_row.get("account_name", "")).strip()
+                if not dwx_acc_raw or dwx_acc_raw.upper() in ("AUTO_ROUTED", "DEMO_SPOOLER", "AUTO", "UNKNOWN", "NONE", "NULL"):
+                    dwx_acc_display = str((dwx_fresh_acc_snap or {}).get("account_name") or "Darwinex").strip()
+                else:
+                    dwx_acc_display = dwx_acc_raw
+
+                dwx_scope_text = self._format_position_scope(dwx_row, dwx_all_rows)
+
+                dwx_entry = _parse_float_safe(dwx_row.get("entry_price"), fallback=0.0)
+                dwx_init_sl = _parse_float_safe(dwx_row.get("sl_price"), fallback=0.0)
+                dwx_cur_sl = _parse_float_safe(dwx_row.get("current_sl"), fallback=0.0)
+                dwx_active_sl = dwx_cur_sl if dwx_cur_sl > 0.0 else dwx_init_sl
+
+                if dwx_has_fresh_snap:
+                    dwx_live_px = 0.0
+                    dwx_r_str = "n/a"
+                    px_entry = dwx_live_prices.get(dwx_norm_sym)
+                    if not isinstance(px_entry, dict) and dwx_sym_raw:
+                        px_entry = dwx_live_prices.get(dwx_sym_raw) or dwx_live_prices.get(dwx_sym_raw.upper())
+                    if isinstance(px_entry, dict):
+                        if dwx_is_long:
+                            dwx_live_px = _parse_float_safe(px_entry.get("bid"), fallback=0.0)
+                        else:
+                            dwx_live_px = _parse_float_safe(px_entry.get("ask"), fallback=0.0)
+                        if dwx_live_px <= 0.0:
+                            dwx_live_px = _parse_float_safe(px_entry.get("last"), fallback=0.0)
+
+                    if dwx_entry > 0.0 and dwx_init_sl > 0.0 and dwx_live_px > 0.0:
+                        dwx_risk_unit = abs(dwx_entry - dwx_init_sl)
+                        if dwx_risk_unit > 0.0:
+                            dwx_curr_r = (
+                                ((dwx_live_px - dwx_entry) / dwx_risk_unit)
+                                if dwx_is_long
+                                else ((dwx_entry - dwx_live_px) / dwx_risk_unit)
+                            )
+                            dwx_r_str = f"{dwx_curr_r:+.2f} R"
+
+                    dwx_px_str = _fmt_price_fleet(dwx_live_px, dwx_norm_sym, True)
+                    dwx_kurs_str = f"{dwx_px_str} ({dwx_r_str})"
+                else:
+                    dwx_kurs_str = "n/a <i>(Snapshot offline/veraltet)</i>"
+
+                dwx_is_risk_free = (
+                    dwx_entry > 0.0
+                    and dwx_active_sl > 0.0
+                    and (
+                        (dwx_is_long and dwx_active_sl >= dwx_entry)
+                        or (not dwx_is_long and dwx_active_sl <= dwx_entry)
+                    )
+                )
+                if dwx_is_risk_free:
+                    dwx_risk_val = 0.0
+                else:
+                    raw_dwx_curr_risk = str(dwx_row.get("current_risk_eur", "") or "").strip()
+                    if raw_dwx_curr_risk != "":
+                        try:
+                            dwx_risk_val = max(0.0, round(float(raw_dwx_curr_risk), 2))
+                        except (ValueError, TypeError):
+                            dwx_risk_val = round(_parse_float_safe(dwx_row.get("planned_risk_eur"), fallback=0.0), 2)
+                    else:
+                        dwx_risk_val = round(_parse_float_safe(dwx_row.get("planned_risk_eur"), fallback=0.0), 2)
+
+                if dwx_risk_val <= 0.0:
+                    dwx_risk_val = 0.0
+                    dwx_risk_str = "0.00 € (Risk-Free)"
+                else:
+                    dwx_risk_str = f"{dwx_risk_val:.2f} €"
+
+                darwinex_risk_eur += dwx_risk_val
+                total_risk_eur += dwx_risk_val
+
+                dwx_sl_str = _fmt_price_fleet(dwx_active_sl, dwx_norm_sym, True) if dwx_active_sl > 0.0 else "Kein SL"
+                dwx_disp_sym = html.escape(dwx_sym_raw or dwx_norm_sym)
+                trades_lines.append(
+                    f"• [DARWINEX] <code>{dwx_disp_sym}</code> ({html.escape(dwx_dir)}) auf <code>{html.escape(dwx_acc_display)}</code>\n"
+                    f"  Position: <b>{html.escape(dwx_scope_text)}</b> | Kurs: {dwx_kurs_str} | SL: {dwx_sl_str} | Risk: <b>{html.escape(dwx_risk_str)}</b>"
+                )
+
+            if dwx_has_fresh_snap and isinstance(dwx_fresh_acc_snap, dict):
+                raw_dwx_cnt = dwx_fresh_acc_snap.get("open_positions_count")
+                if raw_dwx_cnt is not None and not isinstance(raw_dwx_cnt, bool):
+                    try:
+                        dwx_snap_open_cnt = int(raw_dwx_cnt)
+                    except (ValueError, TypeError):
+                        dwx_snap_open_cnt = None
+                    if dwx_snap_open_cnt is not None and dwx_snap_open_cnt != len(dwx_open_trades):
+                        trades_lines.append(
+                            f"• [DARWINEX] ⚠️ <i>Sync-Hinweis: Broker meldet {dwx_snap_open_cnt} offene Position(en), "
+                            f"Journal zeigt {len(dwx_open_trades)} (Sync prüfen)</i>"
+                        )
 
         trades_info = "\n".join(trades_lines) + "\n" if trades_lines else "Keine offenen Positionen.\n"
 
@@ -7331,7 +7513,8 @@ class ExecutorDaemon:
             f"💼 <b>OFFENE POSITIONEN (Live-Broker &amp; Journal)</b>\n"
             f"{trades_info}\n"
             f"Gesamtes Restrisiko (EUR): <b>{total_risk_eur:.2f} €</b>\n"
-            f"Gesamtes Restrisiko (USD): <b>{total_risk_usd:.2f} $</b>"
+            f"Gesamtes Restrisiko (USD): <b>{total_risk_usd:.2f} $</b>\n"
+            f"EUR-Aufschlüsselung: FTMO {ftmo_risk_eur:.2f} € | Darwinex {darwinex_risk_eur:.2f} €"
         )
 
         await self.ops_reporter.send_message(report)
@@ -7402,7 +7585,7 @@ class ExecutorDaemon:
                     self._trigger_journal_telemetry_push()
                     
         report = (
-            f"🚨 <b>SYSTEM-NOTAUS VOLLZOGEN</b>\n"
+            f"🚨 <b>[INVARIX] SYSTEM-NOTAUS VOLLZOGEN</b>\n"
             f"Sperrdatei: <code>{html.escape(str(KILL_SWITCH_PATH.name))}</code> AKTIV\n"
             f"NT8 Flatten: {html.escape(str(nt8_res))}\n"
             f"MT5 Flatten: {html.escape(str(mt5_res))}\n"
@@ -9877,6 +10060,371 @@ async def run_test_battery():
             except OSError:
                 pass
         shutil.rmtree(t20_tmp_dir, ignore_errors=True)
+
+    logging.info("--- STARTING TEST 21: Anbieter-Kopfzeilen & Darwinex-Positionen in /fleet ---")
+    t21_mod_globals = globals()
+    t21_tmp_dir = script_dir / "users" / f"_test21_tmp_{uuid.uuid4().hex[:8]}"
+    t21_dwx_dir = script_dir / "users" / "admin_darwinex"
+    t21_dwx_snap_path = t21_dwx_dir / "fleet_snapshot.json"
+    t21_dwx_journal_path = t21_dwx_dir / "trade_journal.csv"
+    t21_dwx_dir_existed = t21_dwx_dir.exists()
+    t21_dwx_snap_existed = t21_dwx_snap_path.exists()
+    t21_dwx_journal_existed = t21_dwx_journal_path.exists()
+    t21_orig_dwx_snap_bytes = t21_dwx_snap_path.read_bytes() if t21_dwx_snap_existed else None
+    t21_orig_dwx_journal_bytes = t21_dwx_journal_path.read_bytes() if t21_dwx_journal_existed else None
+
+    orig_t21_executor_user = t21_mod_globals["EXECUTOR_USER"]
+    orig_t21_nt8_enabled = t21_mod_globals["NT8_ENABLED"]
+    orig_t21_mt5_enabled = t21_mod_globals["MT5_ENABLED"]
+    orig_t21_nt8_account = t21_mod_globals["NT8_ACCOUNT"]
+    orig_t21_mt5_login = t21_mod_globals["MT5_LOGIN"]
+    orig_t21_mt5_available = t21_mod_globals["MT5_AVAILABLE"]
+    orig_t21_get_user_dir = daemon._get_user_dir
+    orig_t21_nt8_connected = daemon.nt8.connected
+    orig_t21_ftmo_connected = daemon.ftmo.connected
+    orig_t21_nt8_positions = daemon.nt8.get_open_positions
+    orig_t21_ftmo_positions = daemon.ftmo.get_open_positions
+    orig_t21_resolve_live = daemon._resolve_live_risk_state
+    orig_t21_rep_send = daemon.reporter.send_message
+    orig_t21_ops_send = daemon.ops_reporter.send_message
+    orig_t21_ops_send_kb = daemon.ops_reporter.send_message_with_keyboard
+
+    t21_rep_msgs = []
+    t21_ops_msgs = []
+    t21_kb_msgs = []
+
+    async def _mock_t21_rep_send(msg: str):
+        t21_rep_msgs.append(str(msg))
+
+    async def _mock_t21_ops_send(msg: str):
+        t21_ops_msgs.append(str(msg))
+
+    async def _mock_t21_ops_send_kb(msg: str, inline_keyboard: list):
+        t21_kb_msgs.append((str(msg), inline_keyboard))
+        return {"ok": True, "result": {"message_id": 2101}}
+
+    async def _mock_t21_nt8_positions(acc_id: str):
+        return []
+
+    async def _mock_t21_ftmo_positions(acc_id: str):
+        return [{
+            "ticket": 991001,
+            "identifier": 991001,
+            "symbol": "EURUSD",
+            "type": 0,
+            "volume": 0.50,
+            "price_open": 1.10000,
+            "price_current": 1.10250,
+            "sl": 1.09700,
+        }]
+
+    async def _mock_t21_resolve_live(account_type: str, account_id: str, fb_balance: float = 0.0, fb_trailing_threshold: float = 0.0) -> dict:
+        if account_type in ("eod_futures", "apex"):
+            return {
+                "live_connected": True,
+                "account_size": 100000.0,
+                "current_balance": 100500.0,
+                "high_watermark": 100500.0,
+                "daily_loss_limit": 0.0,
+                "max_trailing_dd": 3000.0,
+                "max_dd_buffer": 3000.0,
+                "daily_buffer": 0.0,
+                "live_daily_pnl": 100.0,
+                "raw_info": {"currency": "USD"},
+            }
+        return {
+            "live_connected": True,
+            "account_size": 80000.0,
+            "current_balance": 80900.0,
+            "max_dd_buffer": 8900.0,
+            "daily_buffer": 4000.0,
+            "live_daily_pnl": 120.0,
+            "raw_info": {"balance": 80780.0, "currency": "EUR"},
+        }
+
+    try:
+        t21_tmp_dir.mkdir(parents=True, exist_ok=True)
+        daemon.reporter.send_message = _mock_t21_rep_send
+        daemon.ops_reporter.send_message = _mock_t21_ops_send
+        daemon.ops_reporter.send_message_with_keyboard = _mock_t21_ops_send_kb
+
+        # Teil 21a: Anbieter-Kopfzeilen in TelegramReporter & _send_semi_auto_approval_prompt
+        t21_rep_msgs.clear()
+        await daemon.reporter.report_step_1_signal("EURUSD=X", "LONG", "ALLOWED", "ftmo")
+        await daemon.reporter.report_step_2_order("FTMO 80k Auto (1515387754)", "EURUSD=X", 1.0, 1.10000, 1.09500, 1.11500)
+        await daemon.reporter.report_step_2b_trailing("FTMO 80k Auto (1515387754)", "EURUSD", 1.09500, 1.10010, 0.0, currency_symbol="€", position_scope="Runner (Restposition nach Scale-Out, 0.5)")
+        await daemon.reporter.report_step_2c_scale_out("FTMO 80k Auto (1515387754)", "EURUSD", 0.5, 1.10500, "+220.00 €", 0.5, 1.10010, 0.0, currency_symbol="€")
+        await daemon.reporter.report_step_1_signal("XAUUSD", "LONG", "GREEN_FULL", "darwinex")
+        await daemon.reporter.report_step_flatten("Darwinex Zero 25k (3000114827)", "XAUUSD", 2680.0, "HARD_FLATTEN", "+120.00 €", position_scope="Runner (Restposition nach Scale-Out, 0.05)")
+        await daemon.reporter.report_step_3_broker_exit("Darwinex Zero 25k (3000114827)", "XAUUSD", 2690.0, "BROKER_TP_HIT", "+210.00 €", currency_symbol="€", position_scope="Runner (Restposition nach Scale-Out, 0.05)")
+        await daemon.reporter.report_step_4_alert("MT5 Darwinex Verbindungsabbruch erkannt")
+        await daemon.reporter.report_step_1_signal("MNQ", "LONG", "ALLOWED", "eod_futures")
+        await daemon.reporter.report_signal_rejected("MFFU EOD Auto (DEMO10121489)", "MNQ", "RESONO_DENIED", "Puffer erschöpft")
+        await daemon.reporter.report_step_3_ghost("APEX_50K_01", "TRD-21001")
+        await daemon.reporter.report_step_4_alert("Systemweiter Notfall-Alarm ohne Kontobezug")
+        await daemon.reporter.report_signal_rejected("UNBEKANNTES_KONTO", "TESTSYM", "EXPIRED_TTL", "Alter: 200s")
+
+        t21_expected_tags = [
+            "[FTMO]",
+            "[FTMO]",
+            "[FTMO]",
+            "[FTMO]",
+            "[DARWINEX]",
+            "[DARWINEX]",
+            "[DARWINEX]",
+            "[DARWINEX]",
+            "[MFFU EOD]",
+            "[MFFU EOD]",
+            "[APEX]",
+            "[INVARIX]",
+            "[INVARIX]",
+        ]
+        assert len(t21_rep_msgs) == len(t21_expected_tags), (
+            f"Test 21a: Erwartet {len(t21_expected_tags)} Reporter-Nachrichten, erhalten: {len(t21_rep_msgs)}"
+        )
+        for idx_21, (msg_21, exp_tag) in enumerate(zip(t21_rep_msgs, t21_expected_tags), start=1):
+            first_line = msg_21.splitlines()[0] if msg_21 else ""
+            expected_prefix = f"⚙️ <b>{exp_tag} [INVARIX EXECUTION DAEMON |"
+            assert first_line.startswith(expected_prefix), (
+                f"Test 21a (#{idx_21}): Erwartet Kopfzeile '{expected_prefix}...', erhalten: '{first_line}'"
+            )
+
+        t21_kb_msgs.clear()
+        t21_exp_ts = datetime.now(timezone.utc).timestamp() + 900.0
+        t21_semi_cases = [
+            ({"account_type": "eod_futures", "account_name": "MFFU 100k EOD", "account_id": "DEMO10121489", "symbol": "M6E", "direction": "LONG", "entry": 1.1000, "sl_price": 1.0920, "tp_price": 1.1160}, "[MFFU EOD]"),
+            ({"account_type": "darwinex", "account_name": "Darwinex Zero 25k", "account_id": "3000114827", "symbol": "XAUUSD", "direction": "LONG", "entry": 2650.0, "sl_price": 2640.0, "tp_price": 2680.0}, "[DARWINEX]"),
+            ({"account_type": "ftmo", "account_name": "FTMO 80k Auto", "account_id": "1515387754", "symbol": "EURUSD=X", "direction": "LONG", "entry": 1.1000, "sl_price": 1.0950, "tp_price": 1.1150}, "[FTMO]"),
+            ({"account_type": "apex", "account_name": "APEX 50k", "account_id": "APEX_50K_01", "symbol": "MNQ", "direction": "LONG", "entry": 21000.0, "sl_price": 20950.0, "tp_price": 21100.0}, "[APEX]"),
+            ({"account_type": "custom", "account_name": "Custom Desk", "account_id": "ACC_99", "symbol": "TEST", "direction": "LONG", "entry": 100.0, "sl_price": 95.0, "tp_price": 110.0}, "[INVARIX]"),
+        ]
+        for semi_pl, exp_semi_tag in t21_semi_cases:
+            await daemon._send_semi_auto_approval_prompt(semi_pl, f"t21_{uuid.uuid4().hex[:6]}", t21_exp_ts)
+
+        assert len(t21_kb_msgs) == len(t21_semi_cases), (
+            f"Test 21a (Semi-Auto): Erwartet {len(t21_semi_cases)} Keyboard-Nachrichten, erhalten: {len(t21_kb_msgs)}"
+        )
+        for idx_semi, ((kb_msg, _), (_, exp_semi_tag)) in enumerate(zip(t21_kb_msgs, t21_semi_cases), start=1):
+            kb_first_line = kb_msg.splitlines()[0] if kb_msg else ""
+            expected_kb_line = f"🟡 <b>{exp_semi_tag} [SEMI-AUTO FREIGABE ERFORDERLICH]</b>"
+            assert kb_first_line == expected_kb_line, (
+                f"Test 21a (Semi-Auto #{idx_semi}): Erwartet '{expected_kb_line}', erhalten: '{kb_first_line}'"
+            )
+
+        # Teil 21b: /fleet mit Darwinex-Runner (Gleis 2), Live-Kurs/R-Multiple & EUR-Aufschlüsselung
+        t21_cfg = {
+            "lab_accounts": {
+                "ftmo_80k": {
+                    "name": "FTMO 80k Auto",
+                    "broker": "ftmo",
+                    "account_type": "ftmo",
+                    "account_size": 80000.0,
+                    "currency": "EUR",
+                },
+                "mffu_100k": {
+                    "name": "MFFU EOD Auto",
+                    "broker": "mffu",
+                    "account_type": "eod_futures",
+                    "execution_mode": "SEMI_AUTO",
+                    "risk_gear": "EVAL_TURBO",
+                    "account_size": 100000.0,
+                },
+            }
+        }
+        with open(t21_tmp_dir / "ticker_config.json", "w", encoding="utf-8") as f:
+            json.dump(t21_cfg, f, indent=4)
+
+        t21_journal_header = [
+            "id", "account_name", "entry_date", "exit_date", "symbol", "name", "direction",
+            "signal_price", "entry_price", "currency", "fx_rate", "position_size", "contract_type",
+            "point_value", "base_currency", "invest_eur", "sl_price", "current_sl", "tp_price",
+            "planned_risk_eur", "current_risk_eur", "est_fees_eur", "master_score", "setup_type",
+            "mc_robustness", "atr_days", "exit_mode", "status", "exit_price", "pnl_eur",
+            "pnl_pct", "r_multiple", "exit_reason", "notes", "strategy_version", "execution_type",
+        ]
+
+        t21_admin_rows = [
+            {
+                "id": "991001",
+                "account_name": "FTMO 80k Auto (1515387754)",
+                "symbol": "EURUSD=X",
+                "direction": "LONG",
+                "entry_price": "1.10000",
+                "currency": "€",
+                "fx_rate": "0.90909",
+                "position_size": "0.5",
+                "point_value": "100000.0",
+                "sl_price": "1.09500",
+                "current_sl": "1.09700",
+                "planned_risk_eur": "227.27",
+                "current_risk_eur": "136.36",
+                "status": "OPEN",
+            },
+        ]
+        with open(t21_tmp_dir / "trade_journal.csv", "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=t21_journal_header)
+            writer.writeheader()
+            for r in t21_admin_rows:
+                full_r = {k: "" for k in t21_journal_header}
+                full_r.update(r)
+                writer.writerow(full_r)
+
+        t21_dwx_dir.mkdir(parents=True, exist_ok=True)
+        t21_now_iso = datetime.now(timezone.utc).isoformat()
+        with open(t21_dwx_snap_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "schema_version": 1,
+                "updated_at": t21_now_iso,
+                "live_prices": {
+                    "XAUUSD": {
+                        "bid": 2670.00,
+                        "ask": 2670.50,
+                        "last": 2670.25,
+                        "timestamp": t21_now_iso,
+                    }
+                },
+                "accounts": {
+                    "darwinex": {
+                        "account_name": "Darwinex Zero 25k",
+                        "account_id": "3000114827",
+                        "currency": "EUR",
+                        "equity": 25340.00,
+                        "daily_pnl": 140.00,
+                        "max_dd_buffer": 2840.00,
+                        "open_positions_count": 1,
+                    }
+                },
+            }, f, indent=4)
+
+        t21_dwx_rows = [
+            {
+                "id": "DWX_2101",
+                "account_name": "Darwinex Zero 25k (3000114827)",
+                "symbol": "XAUUSD",
+                "direction": "LONG",
+                "entry_price": "2650.00",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.05",
+                "point_value": "86.0",
+                "sl_price": "2640.00",
+                "current_sl": "2645.00",
+                "planned_risk_eur": "43.00",
+                "current_risk_eur": "21.50",
+                "status": "OPEN",
+            },
+            {
+                "id": "DWX_2101_SO1",
+                "account_name": "Darwinex Zero 25k (3000114827)",
+                "symbol": "XAUUSD",
+                "direction": "LONG",
+                "entry_price": "2650.00",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.05",
+                "point_value": "86.0",
+                "sl_price": "2640.00",
+                "current_sl": "2640.00",
+                "planned_risk_eur": "43.00",
+                "current_risk_eur": "0.00",
+                "status": "CLOSED",
+            },
+        ]
+        with open(t21_dwx_journal_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=t21_journal_header)
+            writer.writeheader()
+            for r in t21_dwx_rows:
+                full_r = {k: "" for k in t21_journal_header}
+                full_r.update(r)
+                writer.writerow(full_r)
+
+        t21_mod_globals["EXECUTOR_USER"] = "admin"
+        t21_mod_globals["NT8_ENABLED"] = True
+        t21_mod_globals["MT5_ENABLED"] = True
+        t21_mod_globals["NT8_ACCOUNT"] = "DEMO10121489"
+        t21_mod_globals["MT5_LOGIN"] = 1515387754
+        t21_mod_globals["MT5_AVAILABLE"] = False
+        daemon._get_user_dir = lambda username=None: t21_tmp_dir
+        daemon.nt8.connected = True
+        daemon.ftmo.connected = True
+        daemon.nt8.get_open_positions = _mock_t21_nt8_positions
+        daemon.ftmo.get_open_positions = _mock_t21_ftmo_positions
+        daemon._resolve_live_risk_state = _mock_t21_resolve_live
+
+        t21_ops_msgs.clear()
+        await daemon._cmd_fleet()
+        assert len(t21_ops_msgs) == 1, f"Test 21b: Erwartet 1 /fleet-Nachricht, erhalten: {len(t21_ops_msgs)}"
+        t21_report = t21_ops_msgs[0]
+        assert "OFFENE POSITIONEN" in t21_report, f"Test 21b: Abschnitt 'OFFENE POSITIONEN' fehlt:\n{t21_report}"
+        t21_pos_section = t21_report.split("OFFENE POSITIONEN", 1)[1]
+
+        for exp_pos_tok in (
+            "[DARWINEX]",
+            "XAUUSD",
+            "Runner (Restposition nach Scale-Out, 0.05)",
+            "2670.00 (+2.00 R)",
+            "2645.00",
+            "21.50 €",
+        ):
+            assert exp_pos_tok in t21_pos_section, (
+                f"Test 21b: '{exp_pos_tok}' fehlt im Abschnitt OFFENE POSITIONEN:\n{t21_report}"
+            )
+
+        assert "Gesamtes Restrisiko (EUR): <b>157.86 €</b>" in t21_report, (
+            f"Test 21b: EUR-Gesamtrisiko (136.36 + 21.50 = 157.86 €) fehlerhaft:\n{t21_report}"
+        )
+        assert "Gesamtes Restrisiko (USD): <b>0.00 $</b>" in t21_report, (
+            f"Test 21b: USD-Gesamtrisiko fehlerhaft:\n{t21_report}"
+        )
+        assert "EUR-Aufschlüsselung: FTMO 136.36 € | Darwinex 21.50 €" in t21_report, (
+            f"Test 21b: EUR-Aufschlüsselung fehlerhaft:\n{t21_report}"
+        )
+
+        logging.info("Test 21: Anbieter-Kopfzeilen & Darwinex-Positionen in /fleet erfolgreich.")
+    finally:
+        t21_mod_globals["EXECUTOR_USER"] = orig_t21_executor_user
+        t21_mod_globals["NT8_ENABLED"] = orig_t21_nt8_enabled
+        t21_mod_globals["MT5_ENABLED"] = orig_t21_mt5_enabled
+        t21_mod_globals["NT8_ACCOUNT"] = orig_t21_nt8_account
+        t21_mod_globals["MT5_LOGIN"] = orig_t21_mt5_login
+        t21_mod_globals["MT5_AVAILABLE"] = orig_t21_mt5_available
+        daemon._get_user_dir = orig_t21_get_user_dir
+        daemon.nt8.connected = orig_t21_nt8_connected
+        daemon.ftmo.connected = orig_t21_ftmo_connected
+        daemon.nt8.get_open_positions = orig_t21_nt8_positions
+        daemon.ftmo.get_open_positions = orig_t21_ftmo_positions
+        daemon._resolve_live_risk_state = orig_t21_resolve_live
+        daemon.reporter.send_message = orig_t21_rep_send
+        daemon.ops_reporter.send_message = orig_t21_ops_send
+        daemon.ops_reporter.send_message_with_keyboard = orig_t21_ops_send_kb
+        if t21_dwx_snap_existed and t21_orig_dwx_snap_bytes is not None:
+            t21_dwx_dir.mkdir(parents=True, exist_ok=True)
+            t21_dwx_snap_path.write_bytes(t21_orig_dwx_snap_bytes)
+        elif t21_dwx_snap_path.exists():
+            try:
+                t21_dwx_snap_path.unlink()
+            except OSError:
+                pass
+        if t21_dwx_journal_existed and t21_orig_dwx_journal_bytes is not None:
+            t21_dwx_dir.mkdir(parents=True, exist_ok=True)
+            t21_dwx_journal_path.write_bytes(t21_orig_dwx_journal_bytes)
+        elif t21_dwx_journal_path.exists():
+            try:
+                t21_dwx_journal_path.unlink()
+            except OSError:
+                pass
+        t21_dwx_lock = t21_dwx_journal_path.with_suffix(".lock")
+        if t21_dwx_lock.exists():
+            try:
+                t21_dwx_lock.unlink()
+            except OSError:
+                pass
+        if not t21_dwx_dir_existed and t21_dwx_dir.exists():
+            try:
+                t21_dwx_dir.rmdir()
+            except OSError:
+                pass
+        shutil.rmtree(t21_tmp_dir, ignore_errors=True)
 
     logging.info("Beende Testbatterie, räume Tasks auf...")
     daemon.kill_event.set()

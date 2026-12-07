@@ -9917,11 +9917,14 @@ with tab_fleet:
                 base_pct = min(100.0, total_pct)
                 surplus_pct = max(0.0, total_pct - 100.0)
                 freeze_suffix = " · 🔒 Freeze" if fa["is_frozen"] else ""
+                live_equity = _safe_float(fa.get("equity"), 0.0)
+                curr_str = str(fa.get("currency", "")).strip()
+                equity_label = f"{live_equity:,.2f} {curr_str}".strip()
 
                 x_ftmo_base.append(-base_pct)
                 x_ftmo_surplus.append(-surplus_pct)
                 y_ftmo.append(y_labels[i])
-                texts_ftmo_base.append(f"{fa['name']} · {total_pct:.0f} %{freeze_suffix}")
+                texts_ftmo_base.append(f"{fa['name']} · {equity_label} · {total_pct:.0f} %{freeze_suffix}")
                 texts_ftmo_surplus.append(f"+{surplus_pct:.0f} %" if surplus_pct > 0 else "")
                 hovers_ftmo.append(_build_bar_hover(fa, total_pct, surplus_pct))
                 colors_ftmo.append(get_zone_color(fa["zone"]))
@@ -9962,11 +9965,14 @@ with tab_fleet:
                 base_pct = min(100.0, total_pct)
                 surplus_pct = max(0.0, total_pct - 100.0)
                 freeze_suffix = " · 🔒 Freeze" if fa["is_frozen"] else ""
+                live_equity = _safe_float(fa.get("equity"), 0.0)
+                curr_str = str(fa.get("currency", "")).strip()
+                equity_label = f"{live_equity:,.2f} {curr_str}".strip()
 
                 x_apex_base.append(base_pct)
                 x_apex_surplus.append(surplus_pct)
                 y_apex.append(y_labels[i])
-                texts_apex_base.append(f"{fa['name']} · {total_pct:.0f} %{freeze_suffix}")
+                texts_apex_base.append(f"{fa['name']} · {equity_label} · {total_pct:.0f} %{freeze_suffix}")
                 texts_apex_surplus.append(f"+{surplus_pct:.0f} %" if surplus_pct > 0 else "")
                 hovers_apex.append(_build_bar_hover(fa, total_pct, surplus_pct))
                 colors_apex.append(get_zone_color(fa["zone"]))
