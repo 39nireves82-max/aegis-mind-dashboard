@@ -317,6 +317,8 @@ class TelegramReporter:
             return "[MFFU EOD]"
         if "apex" in blob:
             return "[APEX]"
+        if EXECUTOR_USER == "admin_darwinex":
+            return "[DARWINEX]"
         return "[INVARIX]"
 
     @classmethod
@@ -434,7 +436,19 @@ class TelegramReporter:
         msg = f"{prefix}🚨 <b>Stufe 4: SYSTEM-ALARM / KILL SWITCH</b>\n{alert_msg}"
         await self.send_message(msg)
 
-    async def report_step_2b_trailing(self, account_id: str, symbol: str, old_sl: float, new_sl: float, current_risk_eur: float, currency_symbol: str = "€", position_scope: str = ""):
+    async def report_step_2b_trailing(
+        self,
+        account_id: str,
+        symbol: str,
+        old_sl: float,
+        new_sl: float,
+        current_risk_eur: float,
+        currency_symbol: str = "€",
+        position_scope: str = "",
+        current_price: float = 0.0,
+        current_r: float | None = None,
+        symbol_hint: str = "",
+    ):
         prefix = self.build_daemon_prefix(account_id)
         curr = str(currency_symbol or "€").strip() or "€"
         if float(current_risk_eur) <= 0.0:
@@ -444,7 +458,38 @@ class TelegramReporter:
 
         scope_clean = str(position_scope or "").strip()
         scope_line = f"\nPosition: <b>{html.escape(scope_clean)}</b>" if scope_clean else ""
-        msg = f"{prefix}🎯 <b>Stufe 2b: Trailing-Stop Modifiziert</b>\nKonto: <code>{account_id}</code>\nAsset: <code>{symbol}</code>{scope_line}\nStop: <code>{old_sl}</code> ➔ <b>{new_sl}</b>\nRestrisiko: <b>{risk_str}</b>"
+
+        kurs_line = ""
+        px_val = _parse_float_safe(current_price, fallback=0.0)
+        if px_val > 0.0:
+            sym_ref = str(symbol_hint or symbol or "").strip()
+            norm_ref = _normalize_darwinex_symbol(sym_ref) or sym_ref.upper().split()[0].replace("=X", "").replace("=F", "")
+            if "JPY" in norm_ref:
+                px_str = f"{px_val:.3f}"
+            elif (
+                len(norm_ref) == 6
+                and norm_ref.isalpha()
+                and not norm_ref.startswith(("XAU", "XTI", "XAG", "XBR", "XPT", "XPD"))
+            ):
+                px_str = f"{px_val:.5f}"
+            else:
+                px_str = f"{px_val:.2f}"
+
+            parsed_r = None
+            if current_r is not None and not isinstance(current_r, bool):
+                try:
+                    cand_r = float(current_r)
+                    if cand_r == cand_r and cand_r not in (float("inf"), float("-inf")):
+                        parsed_r = cand_r
+                except (ValueError, TypeError):
+                    parsed_r = None
+
+            if parsed_r is not None:
+                kurs_line = f"\nKurs: <b>{px_str} ({parsed_r:+.2f} R)</b>"
+            else:
+                kurs_line = f"\nKurs: <b>{px_str}</b>"
+
+        msg = f"{prefix}🎯 <b>Stufe 2b: Trailing-Stop Modifiziert</b>\nKonto: <code>{account_id}</code>\nAsset: <code>{symbol}</code>{scope_line}{kurs_line}\nStop: <code>{old_sl}</code> ➔ <b>{new_sl}</b>\nRestrisiko: <b>{risk_str}</b>"
         await self.send_message(msg)
 
     async def report_step_2c_scale_out(
@@ -2080,7 +2125,9 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
             "time": latest_deal.time,
             "comment": str(latest_deal.comment),
             "has_net_pnl": True,
-            "net_pnl": net_pnl
+            "net_pnl": net_pnl,
+            "deal_count": len(pos_deals),
+            "position_id": int(getattr(latest_deal, "position_id", 0) or 0)
         }
 
     async def get_working_orders_unlocked(self, account_id: str) -> list:
@@ -2262,14 +2309,18 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
                         current_target = pos
                         break
             
-            if current_target is None:
-                if not clean_target_id or clean_target_id.startswith("AUTO_"):
-                    for pos in positions:
-                        if getattr(pos, "magic", 0) == self.MAGIC_NUMBER:
+            if current_target is None and positions:
+                magic_positions = [pos for pos in positions if getattr(pos, "magic", 0) == self.MAGIC_NUMBER]
+                candidate_positions = magic_positions if magic_positions else list(positions)
+                if expected_max_vol is not None:
+                    for pos in candidate_positions:
+                        if float(pos.volume) <= expected_max_vol + 1e-8:
                             current_target = pos
                             break
-                    if current_target is None and positions:
-                        current_target = positions[0]
+                    if current_target is None and candidate_positions:
+                        current_target = candidate_positions[0]
+                elif candidate_positions:
+                    current_target = candidate_positions[0]
 
             if current_target is not None:
                 if expected_max_vol is not None:
@@ -2289,13 +2340,19 @@ class FTMOBrokerAdapter(BaseBrokerAdapter):
                 return {"status": "NO_POSITION_FOUND", "reason": f"Ticket {clean_target_id} not found or vol wait failed"}
             return {"status": "NO_POSITION_FOUND", "reason": "No positions for symbol"}
 
+        if clean_target_id and not clean_target_id.startswith("AUTO_") and str(target_pos.ticket).strip() != clean_target_id:
+            logging.info(
+                f"FTMOBrokerAdapter: Ticket-Wechsel erkannt für {resolved_sym} "
+                f"(alt: {clean_target_id} -> neu: {target_pos.ticket}, Vol: {target_pos.volume})."
+            )
+
         current_tp = float(getattr(target_pos, "tp", 0.0) or 0.0)
         
         rounded_sl = round(float(new_sl), sym_info.digits)
         pos_sl = float(getattr(target_pos, "sl", 0.0) or 0.0)
         
         if abs(pos_sl - rounded_sl) < (10 ** -sym_info.digits):
-            return {"status": "MODIFIED", "reason": "ALREADY_AT_PRICE", "new_sl": pos_sl}
+            return {"status": "MODIFIED", "reason": "ALREADY_AT_PRICE", "new_sl": pos_sl, "ticket": int(target_pos.ticket)}
 
         tick = await asyncio.to_thread(mt5.symbol_info_tick, resolved_sym)
         if tick is None or (tick.bid <= 0.0 and tick.ask <= 0.0):
@@ -3114,23 +3171,29 @@ class ExecutorDaemon:
         formatted = f"{val:.2f}".rstrip("0").rstrip(".")
         return formatted if formatted else "0"
 
+    @staticmethod
+    def _extract_orig_trade_id(notes: str) -> str:
+        match = re.search(r"OrigID:([^\s;|,]+)", str(notes or ""))
+        return match.group(1).strip() if match else ""
+
     def _format_position_scope(self, trade_row: dict, all_rows: list) -> str:
         # Erkennt anhand der Journal-Zeilen, ob eine Position ein Runner nach Scale-Out oder eine Gesamtposition ist.
         if not isinstance(trade_row, dict):
             return ""
         trade_id = str(trade_row.get("id", "")).strip()
+        orig_id = self._extract_orig_trade_id(trade_row.get("notes", ""))
         qty_str = self._format_qty_clean(trade_row.get("position_size", 0.0))
 
+        cand_ids = [cid for cid in (trade_id, orig_id) if cid]
         is_runner = False
-        if trade_id:
-            if "_SO" in trade_id:
-                is_runner = True
-            elif all_rows:
-                prefix = f"{trade_id}_SO"
-                for row in all_rows:
-                    if isinstance(row, dict) and str(row.get("id", "")).strip().startswith(prefix):
-                        is_runner = True
-                        break
+        if trade_id and "_SO" in trade_id:
+            is_runner = True
+        elif cand_ids and all_rows:
+            prefixes = tuple(f"{cid}_SO" for cid in cand_ids)
+            for row in all_rows:
+                if isinstance(row, dict) and str(row.get("id", "")).strip().startswith(prefixes):
+                    is_runner = True
+                    break
 
         if is_runner:
             return f"Runner (Restposition nach Scale-Out, {qty_str})"
@@ -3807,6 +3870,30 @@ class ExecutorDaemon:
 
                         if is_ftmo and deal_info and deal_info.get("has_net_pnl") and deal_info.get("net_pnl") is not None:
                             net_pnl_val = round(float(deal_info["net_pnl"]), 2)
+                            orig_id_sync = self._extract_orig_trade_id(trade.get("notes", ""))
+                            cand_ids_sync = [cid for cid in (trade_id, orig_id_sync) if cid]
+                            so_tranches = []
+                            already_booked_so_pnl = 0.0
+                            if cand_ids_sync:
+                                so_prefixes = tuple(f"{cid}_SO" for cid in cand_ids_sync)
+                                for r_so in rows:
+                                    if r_so is trade:
+                                        continue
+                                    if str(r_so.get("status", "")).strip().upper() != "CLOSED":
+                                        continue
+                                    r_so_id = str(r_so.get("id", "")).strip()
+                                    if r_so_id.startswith(so_prefixes):
+                                        so_tranches.append(r_so)
+                                        try:
+                                            so_pnl_item = float(str(r_so.get("pnl_eur", "0.0") or "0.0").strip().replace(",", "."))
+                                            if so_pnl_item == so_pnl_item and so_pnl_item not in (float("inf"), float("-inf")):
+                                                already_booked_so_pnl += so_pnl_item
+                                        except (ValueError, TypeError):
+                                            pass
+
+                            deal_count = int(deal_info.get("deal_count") or 0)
+                            if so_tranches and (deal_count > len(so_tranches) or deal_count == 0):
+                                net_pnl_val = round(net_pnl_val - already_booked_so_pnl, 2)
                             if net_pnl_val == 0.0:
                                 net_pnl_val = 0.0
                             trade["pnl_eur"] = str(net_pnl_val)
@@ -3864,6 +3951,11 @@ class ExecutorDaemon:
                             account_id="",
                             account_name=account
                         )
+                        display_sync_symbol = (
+                            (_normalize_darwinex_symbol(symbol) or symbol)
+                            if is_darwinex_trade
+                            else symbol
+                        )
                         sync_pos_scope = self._format_position_scope(trade, rows)
 
                         realized_pnl = f"{trade['pnl_eur']} {curr_sym}"
@@ -3873,7 +3965,7 @@ class ExecutorDaemon:
                         try:
                             await self.reporter.report_step_3_broker_exit(
                                 display_sync_account,
-                                symbol,
+                                display_sync_symbol,
                                 real_exit_price,
                                 tg_exit_label,
                                 realized_pnl,
@@ -3885,7 +3977,7 @@ class ExecutorDaemon:
                                 raise
                             await self.reporter.report_step_3_broker_exit(
                                 display_sync_account,
-                                symbol,
+                                display_sync_symbol,
                                 real_exit_price,
                                 tg_exit_label,
                                 realized_pnl,
@@ -4410,9 +4502,14 @@ class ExecutorDaemon:
         elif account_type == "darwinex":
             dwx_cfg = live_state.get("account_cfg") or darwinex_cfg or {}
             dir_upper = str(direction).strip().upper()
+            orig_sig_entry = float(entry or 0.0)
+            orig_sig_sl = float(sl or 0.0)
+            orig_sig_tp = float(tp or 0.0)
             c_price = float(c_price)
             sl = float(sl)
+            tp = float(tp)
             sym_specs = None
+            dwx_live_tick_fetched = False
 
             if self.ftmo.connected and MT5_AVAILABLE:
                 try:
@@ -4430,6 +4527,7 @@ class ExecutorDaemon:
                         if live_px > 0.0:
                             c_price = live_px
                             entry = live_px
+                            dwx_live_tick_fetched = True
                 except Exception as tick_err:
                     logging.warning(f"Darwinex Pre-RESONO Live-Tick Abruf für {symbol} fehlgeschlagen: {tick_err}")
 
@@ -4438,6 +4536,45 @@ class ExecutorDaemon:
                 except Exception as spec_err:
                     logging.warning(f"Darwinex get_symbol_specs({symbol}) fehlgeschlagen: {spec_err}")
                     sym_specs = None
+
+            orig_sym_upper = str(symbol or "").strip().upper()
+            futures_to_cfd_tickers = {"NQ=F", "MNQ", "MNQ=F", "NQ", "GC=F", "MGC", "MGC=F", "GC", "CL=F", "MCL", "MCL=F", "CL"}
+            is_futures_to_cfd = (
+                clean_darwinex_sym in ("NDX", "XAUUSD", "XTIUSD")
+                or orig_sym_upper in futures_to_cfd_tickers
+            )
+            if (
+                dwx_live_tick_fetched
+                and is_futures_to_cfd
+                and c_price > 0.0
+                and orig_sig_entry > 0.0
+                and abs(c_price - orig_sig_entry) > 1e-9
+            ):
+                sl_dist = abs(orig_sig_entry - orig_sig_sl) if orig_sig_sl > 0.0 else 0.0
+                tp_dist = abs(orig_sig_tp - orig_sig_entry) if orig_sig_tp > 0.0 else 0.0
+                proj_digits = 2
+                if isinstance(sym_specs, dict) and sym_specs.get("digits") is not None:
+                    try:
+                        proj_digits = int(sym_specs.get("digits"))
+                    except (ValueError, TypeError):
+                        proj_digits = 2
+
+                if dir_upper == "LONG":
+                    if sl_dist > 0.0:
+                        sl = round(c_price - sl_dist, proj_digits)
+                    if tp_dist > 0.0:
+                        tp = round(c_price + tp_dist, proj_digits)
+                elif dir_upper == "SHORT":
+                    if sl_dist > 0.0:
+                        sl = round(c_price + sl_dist, proj_digits)
+                    if tp_dist > 0.0:
+                        tp = round(c_price - tp_dist, proj_digits)
+
+                logging.info(
+                    f"Darwinex Futures-zu-CFD Basis-Projektion [{symbol} -> {clean_darwinex_sym or symbol} | {dir_upper}]: "
+                    f"Signal(Entry={orig_sig_entry}, SL={orig_sig_sl}, TP={orig_sig_tp}) -> "
+                    f"CFD(Entry={c_price}, SL={sl}, TP={tp}, Basis={c_price - orig_sig_entry:+.{proj_digits}f})"
+                )
 
             if c_price <= 0.0 or sl <= 0.0:
                 breach_reason = f"Ungültiger Kurs oder Stop-Loss vor RESONO (Kurs={c_price}, SL={sl})"
@@ -4517,6 +4654,8 @@ class ExecutorDaemon:
             signal_data["direction"] = dir_upper
             signal_data["current_price"] = c_price
             signal_data["entry_price"] = entry
+            signal_data["sl_price"] = sl
+            signal_data["tp_price"] = tp
             signal_data["stop_distance_points"] = stop_distance
             signal_data["stop_loss_distance"] = stop_distance
             signal_data["point_value"] = pt_val
@@ -4591,7 +4730,12 @@ class ExecutorDaemon:
                     account_type=account_type,
                     account_id=str(account_id or "")
                 )
-                await self.reporter.report_step_2_order(display_order_account, symbol, exec_qty, exec_entry, exec_sl, exec_tp)
+                display_order_symbol = (
+                    (_normalize_darwinex_symbol(symbol) or symbol)
+                    if account_type == "darwinex"
+                    else symbol
+                )
+                await self.reporter.report_step_2_order(display_order_account, display_order_symbol, exec_qty, exec_entry, exec_sl, exec_tp)
             elif status == "MARKET_CLOSED":
                 logging.info(f"[{account_type.upper()}] MARKET CLOSED erkannt. Die Order-Struktur für {symbol} ist valide. Pipeline erfolgreich getestet.")
             elif status == "VOLUME_TOO_SMALL":
@@ -4924,10 +5068,16 @@ class ExecutorDaemon:
                             new_qty=raw_runner_qty
                         )
 
+                        raw_mod_ticket = None
                         if mod_res.get("status") in ("MODIFIED", "SUBMITTED"):
                             executed_new_sl = float(mod_res.get("new_sl", raw_new_sl))
+                            raw_mod_ticket = mod_res.get("ticket")
                         else:
-                            logging.warning(f"Scale-Out: Primärer Stop-Mod fehlgeschlagen. Versuche Notfall-Mengenreduktion (Schritt 2b).")
+                            logging.warning(
+                                f"Scale-Out: Primärer Stop-Mod fehlgeschlagen "
+                                f"(reason={mod_res.get('reason')}, retcode={mod_res.get('retcode')}, detail={mod_res.get('detail')}). "
+                                f"Versuche Notfall-Mengenreduktion (Schritt 2b)."
+                            )
                             fallback_res = await adapter.modify_stop_loss(
                                 account_id=target_account,
                                 symbol=target_symbol or matched_row.get("symbol", ""),
@@ -4935,9 +5085,16 @@ class ExecutorDaemon:
                                 order_id=active_order_id,
                                 new_qty=raw_runner_qty
                             )
-                            if fallback_res.get("status") not in ("MODIFIED", "SUBMITTED"):
+                            if fallback_res.get("status") in ("MODIFIED", "SUBMITTED"):
+                                executed_new_sl = float(fallback_res.get("new_sl", old_sl))
+                                raw_mod_ticket = fallback_res.get("ticket")
+                            else:
                                 double_fault = True
-                                logging.critical(f"SCALE-OUT DOUBLE FAULT: Partial Close (FILLED), aber Stop-Reduktion abgelehnt (Rest: {raw_runner_qty})!")
+                                logging.critical(
+                                    f"SCALE-OUT DOUBLE FAULT: Partial Close (FILLED), aber Stop-Reduktion abgelehnt "
+                                    f"(Rest: {raw_runner_qty}, reason={fallback_res.get('reason')}, "
+                                    f"retcode={fallback_res.get('retcode')}, detail={fallback_res.get('detail')})!"
+                                )
                                 await self.reporter.report_step_4_alert(f"<b>CRITICAL: SCALE-OUT DOUBLE FAULT</b>\nTrade: <code>{req_trade_id}</code>\nDer Broker hat den Stop-Modify (auch Fallback) abgelehnt. Position ist nun OVERHEDGED / UNGESCHÜTZT!")
 
                         # Schritt 3: Transaktionaler Journal-Commit
@@ -4977,7 +5134,40 @@ class ExecutorDaemon:
                         tranche1["pnl_eur"] = str(round(pnl_raw, 2)) if is_profit else str(round(-pnl_raw, 2))
                         rows.append(tranche1)
 
-                        matched_row["status"] = "CRITICAL_UNPROTECTED_OR_OVERHEDGED" if double_fault else "OPEN"
+                        new_ticket_str = ""
+                        if raw_mod_ticket is not None and not isinstance(raw_mod_ticket, bool):
+                            try:
+                                parsed_mod_ticket = int(str(raw_mod_ticket).strip())
+                                if parsed_mod_ticket > 0:
+                                    new_ticket_str = str(parsed_mod_ticket)
+                            except (ValueError, TypeError):
+                                new_ticket_str = ""
+
+                        if new_ticket_str and new_ticket_str != req_trade_id:
+                            existing_ids = {str(r.get("id", "")).strip() for r in rows if r is not matched_row}
+                            if new_ticket_str not in existing_ids:
+                                matched_row["id"] = new_ticket_str
+                                if "notes" not in header:
+                                    header.append("notes")
+                                    for r in rows:
+                                        if "notes" not in r:
+                                            r["notes"] = ""
+                                orig_tag = f"OrigID:{req_trade_id}"
+                                existing_notes = str(matched_row.get("notes", "") or "").strip()
+                                if orig_tag not in existing_notes:
+                                    matched_row["notes"] = f"{existing_notes} | {orig_tag}" if existing_notes else orig_tag
+
+                        matched_row["status"] = "OPEN"
+                        if double_fault:
+                            if "notes" not in header:
+                                header.append("notes")
+                                for r in rows:
+                                    if "notes" not in r:
+                                        r["notes"] = ""
+                            df_warn = "WARNUNG: SCALE_OUT_DOUBLE_FAULT (Stop-Nachzug fehlgeschlagen, Retry aktiv)"
+                            existing_notes = str(matched_row.get("notes", "") or "").strip()
+                            if df_warn not in existing_notes:
+                                matched_row["notes"] = f"{existing_notes} | {df_warn}" if existing_notes else df_warn
                         matched_row["position_size"] = str(raw_runner_qty)
                         matched_row["planned_risk_eur"] = str(round(orig_risk - (orig_risk * split_pct), 2))
                         matched_row["est_fees_eur"] = str(round(orig_fees - (orig_fees * split_pct), 2))
@@ -5029,9 +5219,14 @@ class ExecutorDaemon:
                             account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
                             account_name=str(matched_row.get("account_name") or target_account or "")
                         )
+                        display_so_symbol = (
+                            (_normalize_darwinex_symbol(target_symbol or str(matched_row.get("symbol", ""))) or clean_target_sym or str(matched_row.get("symbol", "")))
+                            if target_account_type == "darwinex"
+                            else (clean_target_sym or str(matched_row.get("symbol", "")))
+                        )
                         await self.reporter.report_step_2c_scale_out(
                             account_id=display_so_account,
-                            symbol=clean_target_sym or str(matched_row.get("symbol", "")),
+                            symbol=display_so_symbol,
                             sold_qty=confirmed_sold_qty,
                             exit_price=real_exit_price,
                             pnl_str=so_pnl_str,
@@ -5158,7 +5353,10 @@ class ExecutorDaemon:
                         else:
                             row_sym = str(matched_row.get("symbol", "")).upper()
                             row_acc = str(matched_row.get("account_name", "")).upper()
-                            if "=X" in row_sym or "FTMO" in row_acc:
+                            acc_hint = f"{target_account} {row_acc}".upper()
+                            if "DARWINEX" in acc_hint or EXECUTOR_USER == "admin_darwinex":
+                                target_account_type = "darwinex"
+                            elif "=X" in row_sym or "FTMO" in row_acc:
                                 target_account_type = "ftmo"
                             else:
                                 target_account_type = "apex"
@@ -5236,15 +5434,91 @@ class ExecutorDaemon:
                             )
                             mod_pos_scope = self._format_position_scope(matched_row, rows)
 
-                            await self.reporter.report_step_2b_trailing(
-                                account_id=display_mod_account,
-                                symbol=clean_target_sym,
-                                old_sl=current_sl,
-                                new_sl=executed_new_sl,
-                                current_risk_eur=updated_risk_eur,
-                                currency_symbol=mod_curr_sym,
-                                position_scope=mod_pos_scope
+                            display_mod_symbol = (
+                                (_normalize_darwinex_symbol(target_symbol) or clean_target_sym)
+                                if target_account_type == "darwinex"
+                                else clean_target_sym
                             )
+                            mod_current_price = _parse_float_safe(signal_payload.get("current_price"), fallback=0.0)
+                            mod_current_r = None
+                            raw_mod_r = signal_payload.get("current_r")
+                            if raw_mod_r is not None and not isinstance(raw_mod_r, bool) and str(raw_mod_r).strip() != "":
+                                try:
+                                    cand_mod_r = float(str(raw_mod_r).strip())
+                                    if cand_mod_r == cand_mod_r and cand_mod_r not in (float("inf"), float("-inf")):
+                                        mod_current_r = cand_mod_r
+                                except (ValueError, TypeError):
+                                    mod_current_r = None
+
+                            if mod_current_price <= 0.0:
+                                if target_account_type in ("ftmo", "darwinex") and self.ftmo.connected and MT5_AVAILABLE:
+                                    try:
+                                        async with self.ftmo._mt5_lock:
+                                            resolved_mod_sym = await self.ftmo._resolve_broker_symbol(target_symbol or matched_row.get("symbol", ""))
+                                            mod_tick = await asyncio.to_thread(mt5.symbol_info_tick, resolved_mod_sym)
+                                        if mod_tick is not None:
+                                            live_mod_px = (
+                                                float(getattr(mod_tick, "bid", 0.0) or 0.0)
+                                                if direction == "LONG"
+                                                else float(getattr(mod_tick, "ask", 0.0) or 0.0)
+                                            )
+                                            if live_mod_px <= 0.0:
+                                                live_mod_px = float(getattr(mod_tick, "last", 0.0) or 0.0)
+                                            if live_mod_px > 0.0:
+                                                mod_current_price = live_mod_px
+                                    except Exception as mod_tick_err:
+                                        logging.warning(f"MODIFY_STOP Live-Kurs Abruf (MT5) für {target_symbol} fehlgeschlagen: {mod_tick_err}")
+                                elif target_account_type in ("apex", "eod_futures") and NT8_ENABLED and self.nt8.connected:
+                                    try:
+                                        mod_quote = await self.nt8.get_quote(target_symbol or matched_row.get("symbol", ""), target_account)
+                                        if isinstance(mod_quote, dict):
+                                            live_mod_px = (
+                                                _parse_float_safe(mod_quote.get("bid"), fallback=0.0)
+                                                if direction == "LONG"
+                                                else _parse_float_safe(mod_quote.get("ask"), fallback=0.0)
+                                            )
+                                            if live_mod_px <= 0.0:
+                                                live_mod_px = _parse_float_safe(mod_quote.get("last"), fallback=0.0)
+                                            if live_mod_px > 0.0:
+                                                mod_current_price = live_mod_px
+                                    except Exception as mod_quote_err:
+                                        logging.warning(f"MODIFY_STOP Live-Kurs Abruf (NT8) für {target_symbol} fehlgeschlagen: {mod_quote_err}")
+
+                            if mod_current_r is None and mod_current_price > 0.0 and entry_price > 0.0:
+                                init_sl_for_r = _parse_float_safe(matched_row.get("sl_price"), fallback=0.0)
+                                if init_sl_for_r > 0.0:
+                                    risk_unit_for_r = abs(entry_price - init_sl_for_r)
+                                    if risk_unit_for_r > 0.0:
+                                        if direction == "LONG":
+                                            mod_current_r = round((mod_current_price - entry_price) / risk_unit_for_r, 2)
+                                        elif direction == "SHORT":
+                                            mod_current_r = round((entry_price - mod_current_price) / risk_unit_for_r, 2)
+
+                            try:
+                                await self.reporter.report_step_2b_trailing(
+                                    account_id=display_mod_account,
+                                    symbol=display_mod_symbol,
+                                    old_sl=current_sl,
+                                    new_sl=executed_new_sl,
+                                    current_risk_eur=updated_risk_eur,
+                                    currency_symbol=mod_curr_sym,
+                                    position_scope=mod_pos_scope,
+                                    current_price=mod_current_price,
+                                    current_r=mod_current_r,
+                                    symbol_hint=target_symbol or display_mod_symbol
+                                )
+                            except TypeError as te:
+                                if not any(k in str(te) for k in ("current_price", "current_r", "symbol_hint")):
+                                    raise
+                                await self.reporter.report_step_2b_trailing(
+                                    account_id=display_mod_account,
+                                    symbol=display_mod_symbol,
+                                    old_sl=current_sl,
+                                    new_sl=executed_new_sl,
+                                    current_risk_eur=updated_risk_eur,
+                                    currency_symbol=mod_curr_sym,
+                                    position_scope=mod_pos_scope
+                                )
 
                             signal_payload["status"] = "MODIFIED"
                             signal_payload["executed_sl"] = executed_new_sl
@@ -5399,10 +5673,15 @@ class ExecutorDaemon:
                                 account_id=str(target_account or ""),
                                 account_name=matched_flat_account_name
                             )
+                            display_flat_symbol = (
+                                (_normalize_darwinex_symbol(target_symbol) or target_symbol)
+                                if target_account_type == "darwinex"
+                                else target_symbol
+                            )
                             try:
                                 await self.reporter.report_step_flatten(
                                     display_flat_account,
-                                    target_symbol,
+                                    display_flat_symbol,
                                     exec_price,
                                     exit_reason,
                                     realized_pnl,
@@ -5413,7 +5692,7 @@ class ExecutorDaemon:
                                     raise
                                 await self.reporter.report_step_flatten(
                                     display_flat_account,
-                                    target_symbol,
+                                    display_flat_symbol,
                                     exec_price,
                                     exit_reason,
                                     realized_pnl
@@ -10425,6 +10704,827 @@ async def run_test_battery():
             except OSError:
                 pass
         shutil.rmtree(t21_tmp_dir, ignore_errors=True)
+
+    logging.info("--- STARTING TEST 22: Darwinex Ticket-Wechsel nach Scale-Out, Double-Fault-Status, MODIFY_STOP-Routing & Futures-zu-CFD-Basisversatz ---")
+    t22_mod_globals = globals()
+    t22_tmp_dir = script_dir / "users" / f"_test22_tmp_{uuid.uuid4().hex[:8]}"
+    orig_t22_executor_user = t22_mod_globals["EXECUTOR_USER"]
+    orig_t22_mt5_enabled = t22_mod_globals["MT5_ENABLED"]
+    orig_t22_nt8_enabled = t22_mod_globals["NT8_ENABLED"]
+    orig_t22_mt5_available = t22_mod_globals["MT5_AVAILABLE"]
+    orig_t22_mt5_module = t22_mod_globals["mt5"]
+    orig_t22_get_user_dir = daemon._get_user_dir
+    orig_t22_ftmo_connected = daemon.ftmo.connected
+    orig_t22_ftmo_ensure_conn = daemon.ftmo._ensure_connected
+    orig_t22_ftmo_resolve_sym = daemon.ftmo._resolve_broker_symbol
+    orig_t22_ftmo_partial_close = daemon.ftmo.partial_close
+    orig_t22_ftmo_modify_sl = daemon.ftmo.modify_stop_loss
+    orig_t22_ftmo_open_positions = daemon.ftmo.get_open_positions
+    orig_t22_ftmo_account_info = daemon.ftmo.get_account_info
+    orig_t22_ftmo_symbol_specs = daemon.ftmo.get_symbol_specs
+    orig_t22_ftmo_place_order = daemon.ftmo.place_bracket_order
+    orig_t22_nt8_modify_sl = daemon.nt8.modify_stop_loss
+    orig_t22_rep_s1 = daemon.reporter.report_step_1_signal
+    orig_t22_rep_s2 = daemon.reporter.report_step_2_order
+    orig_t22_rep_2b = daemon.reporter.report_step_2b_trailing
+    orig_t22_rep_2c = daemon.reporter.report_step_2c_scale_out
+    orig_t22_rep_4 = daemon.reporter.report_step_4_alert
+
+    t22_created_sig_names = []
+    t22_order_send_reqs = []
+    t22_alert_msgs = []
+    t22_mt5_mod_calls = []
+    t22_nt8_mod_calls = []
+    t22_rep_2b_calls = []
+    t22_dwx_bracket_calls = []
+
+    class _T22MockPos:
+        def __init__(self, ticket: int, symbol: str, volume: float, magic: int, sl: float, tp: float = 0.0, pos_type: int = 0):
+            self.ticket = ticket
+            self.identifier = ticket
+            self.symbol = symbol
+            self.volume = volume
+            self.magic = magic
+            self.sl = sl
+            self.tp = tp
+            self.type = pos_type
+
+    class _T22MockSymInfo:
+        def __init__(self, digits: int = 2, point: float = 0.01, stops_level: int = 10):
+            self.digits = digits
+            self.point = point
+            self.trade_stops_level = stops_level
+
+    class _T22MockTick:
+        def __init__(self, bid: float, ask: float, last: float = 0.0):
+            self.bid = bid
+            self.ask = ask
+            self.last = last if last > 0.0 else bid
+
+    class _T22MockSendRes:
+        def __init__(self, retcode: int, comment: str = "Done"):
+            self.retcode = retcode
+            self.comment = comment
+
+    t22_mt5_positions_state = [
+        _T22MockPos(ticket=990200, symbol="XAUUSD", volume=0.10, magic=999999, sl=2640.0),
+        _T22MockPos(ticket=990222, symbol="XAUUSD", volume=0.07, magic=FTMOBrokerAdapter.MAGIC_NUMBER, sl=2640.0),
+    ]
+
+    class _T22MockMT5:
+        POSITION_TYPE_BUY = 0
+        POSITION_TYPE_SELL = 1
+        TRADE_ACTION_SLTP = 6
+        TRADE_RETCODE_DONE = 10009
+
+        @staticmethod
+        def symbol_info(sym: str):
+            norm = _normalize_darwinex_symbol(sym)
+            if norm == "NDX":
+                return _T22MockSymInfo(digits=1, point=0.1, stops_level=5)
+            return _T22MockSymInfo(digits=2, point=0.01, stops_level=10)
+
+        @staticmethod
+        def positions_get(symbol=None):
+            return list(t22_mt5_positions_state)
+
+        @staticmethod
+        def symbol_info_tick(sym: str):
+            norm = _normalize_darwinex_symbol(sym)
+            if norm == "NDX":
+                return _T22MockTick(bid=26613.6, ask=26614.0, last=26613.6)
+            return _T22MockTick(bid=2665.0, ask=2665.5, last=2665.2)
+
+        @staticmethod
+        def order_send(request: dict):
+            t22_order_send_reqs.append(dict(request))
+            return _T22MockSendRes(10009, "Done")
+
+        @staticmethod
+        def last_error():
+            return (0, "OK")
+
+    async def _mock_t22_ensure_conn() -> bool:
+        return True
+
+    async def _mock_t22_resolve_sym(sym: str) -> str:
+        return _normalize_darwinex_symbol(sym) or sym
+
+    async def _mock_t22_noop(*args, **kwargs):
+        return None
+
+    async def _mock_t22_rep_4(msg: str):
+        t22_alert_msgs.append(str(msg))
+
+    async def _mock_t22_rep_2b(account_id, symbol, old_sl, new_sl, current_risk_eur, currency_symbol="€", position_scope=""):
+        t22_rep_2b_calls.append({
+            "account_id": account_id,
+            "symbol": symbol,
+            "old_sl": old_sl,
+            "new_sl": new_sl,
+            "current_risk_eur": current_risk_eur,
+            "currency_symbol": currency_symbol,
+            "position_scope": position_scope,
+        })
+
+    try:
+        t22_tmp_dir.mkdir(parents=True, exist_ok=True)
+        t22_cfg = {
+            "lab_accounts": {
+                "darwinex_zero_25k": {
+                    "name": "Darwinex Zero 25k",
+                    "broker": "darwinex",
+                    "account_type": "darwinex",
+                    "execution_mode": "LIVE_AUTO",
+                    "account_size": 25000.0,
+                    "currency": "EUR",
+                    "daily_loss_limit": 0.0,
+                    "max_drawdown_pct": 0.10,
+                    "fixed_risk_pct": 0.005,
+                    "max_open_positions": 3,
+                    "max_usd_cluster": 2,
+                    "exit_profile": "ftmo_swing",
+                }
+            }
+        }
+        with open(t22_tmp_dir / "ticker_config.json", "w", encoding="utf-8") as f:
+            json.dump(t22_cfg, f, indent=4)
+
+        t22_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        t22_mod_globals["MT5_ENABLED"] = True
+        t22_mod_globals["NT8_ENABLED"] = False
+        t22_mod_globals["MT5_AVAILABLE"] = True
+        t22_mod_globals["mt5"] = _T22MockMT5()
+        daemon._get_user_dir = lambda username=None: t22_tmp_dir
+        daemon.ftmo.connected = True
+        daemon.ftmo._ensure_connected = _mock_t22_ensure_conn
+        daemon.ftmo._resolve_broker_symbol = _mock_t22_resolve_sym
+        daemon.reporter.report_step_1_signal = _mock_t22_noop
+        daemon.reporter.report_step_2_order = _mock_t22_noop
+        daemon.reporter.report_step_2b_trailing = _mock_t22_rep_2b
+        daemon.reporter.report_step_2c_scale_out = _mock_t22_noop
+        daemon.reporter.report_step_4_alert = _mock_t22_rep_4
+
+        # Teil 22a: FTMOBrokerAdapter.modify_stop_loss_unlocked Ticket-Wechsel-Fallback & Rückgabe "ticket"
+        t22_mod_res = await daemon.ftmo.modify_stop_loss_unlocked(
+            account_id="DWX_25K",
+            symbol="XAUUSD",
+            new_sl=2650.50,
+            order_id="990111",
+            new_qty=0.07,
+        )
+        assert t22_mod_res.get("status") == "MODIFIED", f"Test 22a: Erwartet MODIFIED, erhalten: {t22_mod_res}"
+        assert t22_mod_res.get("ticket") == 990222, f"Test 22a: Erwartet neues Ticket 990222, erhalten: {t22_mod_res}"
+        assert abs(float(t22_mod_res.get("new_sl", 0.0)) - 2650.50) < 1e-6, f"Test 22a: Falscher new_sl: {t22_mod_res}"
+        assert len(t22_order_send_reqs) == 1 and t22_order_send_reqs[0].get("position") == 990222, (
+            f"Test 22a: order_send muss Position 990222 adressieren, erhalten: {t22_order_send_reqs}"
+        )
+
+        # Bonus-Check 22a: ALREADY_AT_PRICE liefert ebenfalls "ticket"
+        t22_mt5_positions_state[1].sl = 2650.50
+        t22_mod_same = await daemon.ftmo.modify_stop_loss_unlocked(
+            account_id="DWX_25K",
+            symbol="XAUUSD",
+            new_sl=2650.50,
+            order_id="990111",
+            new_qty=0.07,
+        )
+        assert t22_mod_same.get("status") == "MODIFIED" and t22_mod_same.get("reason") == "ALREADY_AT_PRICE", (
+            f"Test 22a (ALREADY_AT_PRICE): Unerwartete Antwort: {t22_mod_same}"
+        )
+        assert t22_mod_same.get("ticket") == 990222, f"Test 22a (ALREADY_AT_PRICE): ticket fehlt: {t22_mod_same}"
+
+        # Teil 22b: SCALE_OUT_AND_PROTECT Double-Fault -> Status bleibt OPEN & erfolgreicher Ticket-Wechsel -> ID + OrigID
+        t22_journal_path = t22_tmp_dir / "trade_journal.csv"
+
+        async def _mock_t22_partial_close(account_id: str, symbol: str, qty: float, is_long: bool, current_price: float = 0.0, order_id: str = "") -> dict:
+            return {"status": "FILLED", "order_id": "T22_PC", "price": 2660.0, "qty": float(qty)}
+
+        async def _mock_t22_modify_sl_fail(account_id: str, symbol: str, new_sl: float, order_id: str = "", oco_id: str = "", new_qty: float = 0.0) -> dict:
+            return {"status": "REJECTED", "retcode": 10016, "reason": "Invalid stops", "detail": "SL too close"}
+
+        daemon.ftmo.partial_close = _mock_t22_partial_close
+        daemon.ftmo.modify_stop_loss = _mock_t22_modify_sl_fail
+
+        daemon._write_to_journal({
+            "broker_order_id": "220001",
+            "account_type": "darwinex",
+            "account_name": "Darwinex Zero 25k",
+            "symbol": "XAUUSD",
+            "direction": "LONG",
+            "execution_price": 2650.0,
+            "sl_price": 2640.0,
+            "tp_price": 0.0,
+            "qty": 0.10,
+            "username": "admin_darwinex",
+        })
+
+        t22_so_fail_name = f"sig_so_t22_df_{uuid.uuid4().hex[:8]}.json"
+        t22_created_sig_names.append(t22_so_fail_name)
+        t22_so_fail_pending = daemon.dir_pending / t22_so_fail_name
+        t22_so_fail_tmp = t22_so_fail_pending.with_suffix(".tmp")
+        with open(t22_so_fail_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": "SCALE_OUT_AND_PROTECT",
+                "account_type": "darwinex",
+                "account_id": "DWX_25K",
+                "trade_id": "220001",
+                "symbol": "XAUUSD",
+                "close_qty": 0.03,
+                "runner_qty": 0.07,
+                "exit_price": 2660.0,
+                "new_sl": 2650.10,
+                "username": "admin_darwinex",
+            }, f, indent=4)
+        t22_so_fail_tmp.replace(t22_so_fail_pending)
+
+        t22_so_fail_exec = daemon.dir_executed / t22_so_fail_name
+        for _ in range(40):
+            if t22_so_fail_exec.exists():
+                break
+            await asyncio.sleep(0.2)
+
+        assert t22_so_fail_exec.exists(), "Test 22b (Double-Fault): Signal wurde nicht nach 03_executed verschoben!"
+        t22_rows_df = {}
+        with open(t22_journal_path, "r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                t22_rows_df[str(row.get("id", "")).strip()] = row
+        assert "220001" in t22_rows_df, "Test 22b (Double-Fault): Runner-Zeile 220001 fehlt!"
+        assert str(t22_rows_df["220001"].get("status", "")).strip().upper() == "OPEN", (
+            f"Test 22b (Double-Fault): Status muss OPEN bleiben, erhalten: {t22_rows_df['220001'].get('status')}"
+        )
+        assert "DOUBLE_FAULT" in str(t22_rows_df["220001"].get("notes", "")), (
+            f"Test 22b (Double-Fault): Warnhinweis fehlt in notes: {t22_rows_df['220001'].get('notes')}"
+        )
+        assert len(t22_alert_msgs) == 1, f"Test 22b (Double-Fault): Prio-1 Telegram-Alert fehlt (count={len(t22_alert_msgs)})!"
+
+        # Teil 22b-2: Erfolgreicher Stop-Mod mit neuem Ticket -> Runner-ID + OrigID in notes
+        async def _mock_t22_modify_sl_new_ticket(account_id: str, symbol: str, new_sl: float, order_id: str = "", oco_id: str = "", new_qty: float = 0.0) -> dict:
+            return {"status": "MODIFIED", "new_sl": float(new_sl), "ticket": 229999}
+
+        daemon.ftmo.modify_stop_loss = _mock_t22_modify_sl_new_ticket
+
+        daemon._write_to_journal({
+            "broker_order_id": "220002",
+            "account_type": "darwinex",
+            "account_name": "Darwinex Zero 25k",
+            "symbol": "XAUUSD",
+            "direction": "LONG",
+            "execution_price": 2650.0,
+            "sl_price": 2640.0,
+            "tp_price": 0.0,
+            "qty": 0.10,
+            "username": "admin_darwinex",
+        })
+
+        t22_so_ok_name = f"sig_so_t22_ok_{uuid.uuid4().hex[:8]}.json"
+        t22_created_sig_names.append(t22_so_ok_name)
+        t22_so_ok_pending = daemon.dir_pending / t22_so_ok_name
+        t22_so_ok_tmp = t22_so_ok_pending.with_suffix(".tmp")
+        with open(t22_so_ok_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": "SCALE_OUT_AND_PROTECT",
+                "account_type": "darwinex",
+                "account_id": "DWX_25K",
+                "trade_id": "220002",
+                "symbol": "XAUUSD",
+                "close_qty": 0.03,
+                "runner_qty": 0.07,
+                "exit_price": 2660.0,
+                "new_sl": 2650.10,
+                "username": "admin_darwinex",
+            }, f, indent=4)
+        t22_so_ok_tmp.replace(t22_so_ok_pending)
+
+        t22_so_ok_exec = daemon.dir_executed / t22_so_ok_name
+        for _ in range(40):
+            if t22_so_ok_exec.exists():
+                break
+            await asyncio.sleep(0.2)
+
+        assert t22_so_ok_exec.exists(), "Test 22b (Ticket-Wechsel): Signal wurde nicht nach 03_executed verschoben!"
+        t22_rows_ok = {}
+        with open(t22_journal_path, "r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                t22_rows_ok[str(row.get("id", "")).strip()] = row
+        assert "220002_SO1" in t22_rows_ok, "Test 22b (Ticket-Wechsel): Teilverkauf 220002_SO1 fehlt!"
+        assert "229999" in t22_rows_ok and "220002" not in t22_rows_ok, (
+            f"Test 22b (Ticket-Wechsel): Runner-ID wurde nicht auf 229999 aktualisiert: {list(t22_rows_ok.keys())}"
+        )
+        assert str(t22_rows_ok["229999"].get("status", "")).strip().upper() == "OPEN", (
+            f"Test 22b (Ticket-Wechsel): Erwartet OPEN für 229999, erhalten: {t22_rows_ok['229999'].get('status')}"
+        )
+        assert "OrigID:220002" in str(t22_rows_ok["229999"].get("notes", "")), (
+            f"Test 22b (Ticket-Wechsel): OrigID:220002 fehlt in notes: {t22_rows_ok['229999'].get('notes')}"
+        )
+
+        # Teil 22c: MODIFY_STOP ohne explizites account_type-Feld routet XAUUSD auf MT5 (darwinex) statt NT8
+        async def _mock_t22_mt5_mod_track(account_id: str, symbol: str, new_sl: float, order_id: str = "", oco_id: str = "", new_qty: float = 0.0) -> dict:
+            t22_mt5_mod_calls.append({"account_id": account_id, "symbol": symbol, "new_sl": float(new_sl), "order_id": order_id})
+            return {"status": "MODIFIED", "new_sl": float(new_sl), "ticket": 229999}
+
+        async def _mock_t22_nt8_mod_track(account_id: str, symbol: str, new_sl: float, order_id: str = "", oco_id: str = "", new_qty: float = 0.0) -> dict:
+            t22_nt8_mod_calls.append({"account_id": account_id, "symbol": symbol, "new_sl": float(new_sl), "order_id": order_id})
+            return {"status": "FAILED", "reason": "SHOULD_NOT_ROUTE_TO_NT8"}
+
+        daemon.ftmo.modify_stop_loss = _mock_t22_mt5_mod_track
+        daemon.nt8.modify_stop_loss = _mock_t22_nt8_mod_track
+
+        t22_mod_name = f"sig_mod_t22_{uuid.uuid4().hex[:8]}.json"
+        t22_created_sig_names.append(t22_mod_name)
+        t22_mod_pending = daemon.dir_pending / t22_mod_name
+        t22_mod_tmp = t22_mod_pending.with_suffix(".tmp")
+        with open(t22_mod_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": "MODIFY_STOP",
+                "trade_id": "229999",
+                "symbol": "XAUUSD",
+                "new_sl": 2655.00,
+                "username": "admin_darwinex",
+            }, f, indent=4)
+        t22_mod_tmp.replace(t22_mod_pending)
+
+        t22_mod_exec = daemon.dir_executed / t22_mod_name
+        for _ in range(40):
+            if t22_mod_exec.exists():
+                break
+            await asyncio.sleep(0.2)
+
+        assert t22_mod_exec.exists(), "Test 22c: MODIFY_STOP für XAUUSD wurde nicht nach 03_executed verschoben!"
+        assert len(t22_mt5_mod_calls) == 1, f"Test 22c: Erwartet genau 1 MT5-modify_stop_loss-Aufruf, erhalten: {len(t22_mt5_mod_calls)}"
+        assert len(t22_nt8_mod_calls) == 0, f"Test 22c: NT8 darf für Darwinex XAUUSD nicht aufgerufen werden! Aufrufe: {t22_nt8_mod_calls}"
+        assert len(t22_rep_2b_calls) == 1 and t22_rep_2b_calls[0]["symbol"] == "XAUUSD", (
+            f"Test 22c: report_step_2b_trailing erwartet symbol='XAUUSD', erhalten: {t22_rep_2b_calls}"
+        )
+
+        # Teil 22d: Futures-zu-CFD-Basisversatz für Darwinex NQ=F Short -> NDX (Entry 26613.6, SL 26663.6, TP 26513.6)
+        async def _mock_t22_get_open_positions(acc_id: str) -> list:
+            return []
+
+        async def _mock_t22_get_account_info(acc_id: str = "") -> dict:
+            return {
+                "account": acc_id or "DWX_25K",
+                "server": "Darwinex-Demo",
+                "currency": "EUR",
+                "balance": 25000.0,
+                "equity": 25000.0,
+                "realized_pnl": 0.0,
+                "unrealized_pnl": 0.0,
+                "daily_pnl": 0.0,
+            }
+
+        async def _mock_t22_get_symbol_specs(sym: str) -> dict:
+            return {
+                "symbol": "NDX",
+                "digits": 1,
+                "point": 0.1,
+                "trade_contract_size": 1.0,
+                "trade_tick_value": 0.09,
+                "trade_tick_size": 0.1,
+                "point_value_account_ccy": 0.9,
+                "volume_min": 0.01,
+                "volume_max": 100.0,
+                "volume_step": 0.01,
+            }
+
+        async def _mock_t22_place_bracket_order(account_id, symbol, direction, qty, entry_price, sl_price, tp_price) -> dict:
+            t22_dwx_bracket_calls.append({
+                "account_id": account_id,
+                "symbol": symbol,
+                "direction": direction,
+                "qty": float(qty),
+                "entry": float(entry_price),
+                "sl": float(sl_price),
+                "tp": float(tp_price),
+            })
+            return {
+                "status": "FILLED",
+                "order_id": "DWX_T22_NDX_1",
+                "price": float(entry_price),
+                "qty": float(qty),
+                "sl_price": float(sl_price),
+                "tp_price": float(tp_price),
+            }
+
+        daemon.ftmo.get_open_positions = _mock_t22_get_open_positions
+        daemon.ftmo.get_account_info = _mock_t22_get_account_info
+        daemon.ftmo.get_symbol_specs = _mock_t22_get_symbol_specs
+        daemon.ftmo.place_bracket_order = _mock_t22_place_bracket_order
+
+        # Leeres Journal für freien Positions-Slot in 22d
+        if t22_journal_path.exists():
+            t22_journal_path.unlink()
+
+        res_t22_ndx = await daemon.process_signal(
+            account_type="darwinex",
+            account_id="DWX_25K",
+            symbol="NQ=F",
+            direction="SHORT",
+            qty=1.0,
+            entry=26824.5,
+            sl=26874.5,
+            tp=26724.5,
+            current_price=26824.5,
+            score=75,
+            setup_type="SETUP_B",
+            balance=25000.0,
+            account_size=25000.0,
+        )
+        assert res_t22_ndx.get("status") == "APPROVED", f"Test 22d: Erwartet APPROVED für NQ=F Short auf Darwinex, erhalten: {res_t22_ndx}"
+        assert len(t22_dwx_bracket_calls) == 1, f"Test 22d: Erwartet 1 place_bracket_order-Aufruf, erhalten: {len(t22_dwx_bracket_calls)}"
+        t22_ord = t22_dwx_bracket_calls[0]
+        assert abs(t22_ord["entry"] - 26613.6) < 1e-6, f"Test 22d: Erwartet Entry=26613.6, erhalten: {t22_ord}"
+        assert abs(t22_ord["sl"] - 26663.6) < 1e-6, f"Test 22d: Erwartet SL=26663.6, erhalten: {t22_ord}"
+        assert abs(t22_ord["tp"] - 26513.6) < 1e-6, f"Test 22d: Erwartet TP=26513.6, erhalten: {t22_ord}"
+        assert t22_ord["tp"] < t22_ord["entry"] < t22_ord["sl"], f"Test 22d: Short-Geometrie verletzt: {t22_ord}"
+
+        logging.info("Test 22: Darwinex Ticket-Wechsel nach Scale-Out, Double-Fault-Status, MODIFY_STOP-Routing & Futures-zu-CFD-Basisversatz erfolgreich.")
+    finally:
+        t22_mod_globals["EXECUTOR_USER"] = orig_t22_executor_user
+        t22_mod_globals["MT5_ENABLED"] = orig_t22_mt5_enabled
+        t22_mod_globals["NT8_ENABLED"] = orig_t22_nt8_enabled
+        t22_mod_globals["MT5_AVAILABLE"] = orig_t22_mt5_available
+        t22_mod_globals["mt5"] = orig_t22_mt5_module
+        daemon._get_user_dir = orig_t22_get_user_dir
+        daemon.ftmo.connected = orig_t22_ftmo_connected
+        daemon.ftmo._ensure_connected = orig_t22_ftmo_ensure_conn
+        daemon.ftmo._resolve_broker_symbol = orig_t22_ftmo_resolve_sym
+        daemon.ftmo.partial_close = orig_t22_ftmo_partial_close
+        daemon.ftmo.modify_stop_loss = orig_t22_ftmo_modify_sl
+        daemon.ftmo.get_open_positions = orig_t22_ftmo_open_positions
+        daemon.ftmo.get_account_info = orig_t22_ftmo_account_info
+        daemon.ftmo.get_symbol_specs = orig_t22_ftmo_symbol_specs
+        daemon.ftmo.place_bracket_order = orig_t22_ftmo_place_order
+        daemon.nt8.modify_stop_loss = orig_t22_nt8_modify_sl
+        daemon.reporter.report_step_1_signal = orig_t22_rep_s1
+        daemon.reporter.report_step_2_order = orig_t22_rep_s2
+        daemon.reporter.report_step_2b_trailing = orig_t22_rep_2b
+        daemon.reporter.report_step_2c_scale_out = orig_t22_rep_2c
+        daemon.reporter.report_step_4_alert = orig_t22_rep_4
+        for sig_name in t22_created_sig_names:
+            for q_dir in (daemon.dir_pending, daemon.dir_processing, daemon.dir_executed, daemon.dir_rejected):
+                sig_art = q_dir / sig_name
+                if sig_art.exists():
+                    try:
+                        sig_art.unlink()
+                    except OSError:
+                        pass
+        shutil.rmtree(t22_tmp_dir, ignore_errors=True)
+
+    logging.info("--- STARTING TEST 23: OrigID-Runner-Erkennung, Stufe-2b Kurs/R-Multiple, [DARWINEX]-Fallback & CSV-Scale-Out-Deduplizierung ---")
+    t23_mod_globals = globals()
+    t23_tmp_dir = script_dir / "users" / f"_test23_tmp_{uuid.uuid4().hex[:8]}"
+    orig_t23_executor_user = t23_mod_globals["EXECUTOR_USER"]
+    orig_t23_mt5_enabled = t23_mod_globals["MT5_ENABLED"]
+    orig_t23_nt8_enabled = t23_mod_globals["NT8_ENABLED"]
+    orig_t23_mt5_available = t23_mod_globals["MT5_AVAILABLE"]
+    orig_t23_mt5_module = t23_mod_globals["mt5"]
+    orig_t23_get_user_dir = daemon._get_user_dir
+    orig_t23_ftmo_connected = daemon.ftmo.connected
+    orig_t23_ftmo_resolve_sym = daemon.ftmo._resolve_broker_symbol
+    orig_t23_ftmo_modify_sl = daemon.ftmo.modify_stop_loss
+    orig_t23_ftmo_open_positions = daemon.ftmo.get_open_positions
+    orig_t23_ftmo_closed_deal = daemon.ftmo.get_closed_deal_info
+    orig_t23_rep_send = daemon.reporter.send_message
+
+    t23_created_sig_names = []
+    t23_sent_msgs = []
+
+    class _T23MockTick:
+        def __init__(self, bid: float, ask: float, last: float = 0.0):
+            self.bid = bid
+            self.ask = ask
+            self.last = last if last > 0.0 else bid
+
+    class _T23MockMT5:
+        @staticmethod
+        def symbol_info_tick(sym: str):
+            norm = _normalize_darwinex_symbol(sym)
+            if norm == "USDJPY":
+                return _T23MockTick(bid=160.953, ask=160.960, last=160.953)
+            return _T23MockTick(bid=100.0, ask=100.1, last=100.0)
+
+    async def _mock_t23_resolve_sym(sym: str) -> str:
+        return _normalize_darwinex_symbol(sym) or sym
+
+    async def _mock_t23_rep_send(msg: str):
+        t23_sent_msgs.append(str(msg))
+
+    async def _mock_t23_modify_sl(account_id: str, symbol: str, new_sl: float, order_id: str = "", oco_id: str = "", new_qty: float = 0.0) -> dict:
+        return {"status": "MODIFIED", "new_sl": float(new_sl), "ticket": 230101}
+
+    async def _mock_t23_open_positions(account_id: str) -> list:
+        return []
+
+    async def _mock_t23_closed_deal(symbol: str, ticket: int = 0) -> dict | None:
+        if ticket == 230001:
+            return {
+                "price": 2690.0,
+                "profit": 210.0,
+                "time": int(time.time()),
+                "comment": "tp",
+                "has_net_pnl": True,
+                "net_pnl": 210.0,
+                "deal_count": 2,
+                "position_id": 230001,
+            }
+        if ticket == 230099:
+            return {
+                "price": 75.50,
+                "profit": 130.0,
+                "time": int(time.time()),
+                "comment": "tp",
+                "has_net_pnl": True,
+                "net_pnl": 130.0,
+                "deal_count": 1,
+                "position_id": 230099,
+            }
+        return None
+
+    try:
+        t23_tmp_dir.mkdir(parents=True, exist_ok=True)
+        t23_cfg = {
+            "lab_accounts": {
+                "darwinex_zero_25k": {
+                    "name": "Darwinex Zero 25k",
+                    "broker": "darwinex",
+                    "account_type": "darwinex",
+                    "execution_mode": "LIVE_AUTO",
+                    "account_size": 25000.0,
+                    "currency": "EUR",
+                    "exit_profile": "ftmo_swing",
+                }
+            }
+        }
+        with open(t23_tmp_dir / "ticker_config.json", "w", encoding="utf-8") as f:
+            json.dump(t23_cfg, f, indent=4)
+
+        daemon._get_user_dir = lambda username=None: t23_tmp_dir
+        daemon.reporter.send_message = _mock_t23_rep_send
+
+        # Teil 23a: _format_position_scope erkennt Runner über OrigID in notes
+        assert daemon._extract_orig_trade_id("OrigID:2133997") == "2133997", "Test 23a: _extract_orig_trade_id Basis fehlgeschlagen!"
+        assert daemon._extract_orig_trade_id("Notiz | OrigID:2133997; weitere Info") == "2133997", "Test 23a: _extract_orig_trade_id Delimiter fehlgeschlagen!"
+        assert daemon._extract_orig_trade_id("Keine Referenz") == "", "Test 23a: _extract_orig_trade_id Leerfall fehlgeschlagen!"
+
+        t23_scope_rows = [
+            {"id": "2133997_SO1", "position_size": "0.03", "status": "CLOSED", "notes": ""},
+            {"id": "2200999", "position_size": "0.07", "status": "OPEN", "notes": "OrigID:2133997"},
+        ]
+        t23_scope = daemon._format_position_scope(t23_scope_rows[1], t23_scope_rows)
+        assert t23_scope == "Runner (Restposition nach Scale-Out, 0.07)", (
+            f"Test 23a: Erwartet Runner-Erkennung via OrigID, erhalten: '{t23_scope}'"
+        )
+
+        # Teil 23b: MODIFY_STOP berechnet fehlendes current_r aus Live-Kurs, Entry & Initial-SL -> "160.953 (+1.88 R)"
+        t23_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        t23_mod_globals["MT5_ENABLED"] = True
+        t23_mod_globals["NT8_ENABLED"] = False
+        t23_mod_globals["MT5_AVAILABLE"] = True
+        t23_mod_globals["mt5"] = _T23MockMT5()
+        daemon.ftmo.connected = True
+        daemon.ftmo._resolve_broker_symbol = _mock_t23_resolve_sym
+        daemon.ftmo.modify_stop_loss = _mock_t23_modify_sl
+
+        t23_journal_header = [
+            "id", "account_name", "entry_date", "exit_date", "symbol", "name", "direction",
+            "signal_price", "entry_price", "currency", "fx_rate", "position_size", "contract_type",
+            "point_value", "base_currency", "invest_eur", "sl_price", "current_sl", "tp_price",
+            "planned_risk_eur", "current_risk_eur", "est_fees_eur", "master_score", "setup_type",
+            "mc_robustness", "atr_days", "exit_mode", "status", "exit_price", "pnl_eur",
+            "pnl_pct", "r_multiple", "exit_reason", "notes", "strategy_version", "execution_type",
+        ]
+        t23_journal_path = t23_tmp_dir / "trade_journal.csv"
+
+        t23_b_rows = [
+            {
+                "id": "230100_SO1",
+                "account_name": "Darwinex Zero 25k",
+                "symbol": "USDJPY=X",
+                "direction": "LONG",
+                "entry_price": "160.013",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.30",
+                "point_value": "600.0",
+                "sl_price": "159.513",
+                "current_sl": "160.020",
+                "planned_risk_eur": "90.00",
+                "current_risk_eur": "0.00",
+                "status": "CLOSED",
+                "pnl_eur": "90.00",
+            },
+            {
+                "id": "230101",
+                "account_name": "Darwinex Zero 25k",
+                "symbol": "USDJPY=X",
+                "direction": "LONG",
+                "entry_price": "160.013",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.70",
+                "point_value": "600.0",
+                "sl_price": "159.513",
+                "current_sl": "160.020",
+                "planned_risk_eur": "210.00",
+                "current_risk_eur": "0.00",
+                "status": "OPEN",
+                "notes": "OrigID:230100",
+            },
+        ]
+        with open(t23_journal_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=t23_journal_header)
+            writer.writeheader()
+            for r in t23_b_rows:
+                full_r = {k: "" for k in t23_journal_header}
+                full_r.update(r)
+                writer.writerow(full_r)
+
+        t23_sent_msgs.clear()
+        t23_mod_name = f"sig_mod_t23_{uuid.uuid4().hex[:8]}.json"
+        t23_created_sig_names.append(t23_mod_name)
+        t23_mod_pending = daemon.dir_pending / t23_mod_name
+        t23_mod_tmp = t23_mod_pending.with_suffix(".tmp")
+        with open(t23_mod_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "action": "MODIFY_STOP",
+                "account_type": "darwinex",
+                "trade_id": "230101",
+                "symbol": "USDJPY=X",
+                "new_sl": 160.350,
+                "username": "admin_darwinex",
+            }, f, indent=4)
+        t23_mod_tmp.replace(t23_mod_pending)
+
+        t23_mod_exec = daemon.dir_executed / t23_mod_name
+        for _ in range(40):
+            if t23_mod_exec.exists():
+                break
+            await asyncio.sleep(0.2)
+
+        assert t23_mod_exec.exists(), "Test 23b: MODIFY_STOP wurde nicht nach 03_executed verschoben!"
+        assert len(t23_sent_msgs) == 1, f"Test 23b: Erwartet 1 Telegram-Meldung, erhalten: {len(t23_sent_msgs)}"
+        t23_mod_msg = t23_sent_msgs[0]
+        assert "160.953 (+1.88 R)" in t23_mod_msg, f"Test 23b: Live-Kurs/R-Multiple fehlt in Stufe-2b-Meldung:\n{t23_mod_msg}"
+        assert "Runner (Restposition nach Scale-Out, 0.7)" in t23_mod_msg, f"Test 23b: Runner-Erkennung via OrigID fehlt:\n{t23_mod_msg}"
+        assert t23_mod_msg.splitlines()[0].startswith("⚙️ <b>[DARWINEX] "), f"Test 23b: [DARWINEX]-Kopfzeile fehlt:\n{t23_mod_msg}"
+
+        # Teil 23c: TelegramReporter.resolve_provider_tag Prozess-Fallback bei EXECUTOR_USER == "admin_darwinex"
+        t23_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        assert TelegramReporter.resolve_provider_tag("Systemweiter Alarm ohne Keyword") == "[DARWINEX]", (
+            "Test 23c: Erwartet [DARWINEX]-Fallback bei admin_darwinex!"
+        )
+        assert TelegramReporter.resolve_provider_tag() == "[DARWINEX]", (
+            "Test 23c: Erwartet [DARWINEX]-Fallback bei leerem Aufruf unter admin_darwinex!"
+        )
+        assert TelegramReporter.resolve_provider_tag("FTMO 80k Auto") == "[FTMO]", (
+            "Test 23c: Explizites FTMO-Keyword muss Vorrang behalten!"
+        )
+        t23_mod_globals["EXECUTOR_USER"] = "admin"
+        assert TelegramReporter.resolve_provider_tag("Systemweiter Alarm ohne Keyword") == "[INVARIX]", (
+            "Test 23c: Erwartet [INVARIX]-Fallback bei admin!"
+        )
+
+        # Teil 23d: sync_broker_exits CSV-Scale-Out-Deduplizierung (deal_count == 2 vs. deal_count == 1)
+        t23_mod_globals["EXECUTOR_USER"] = "admin_darwinex"
+        daemon.ftmo.get_open_positions = _mock_t23_open_positions
+        daemon.ftmo.get_closed_deal_info = _mock_t23_closed_deal
+
+        t23_d_rows = [
+            {
+                "id": "230001_SO1",
+                "account_name": "Darwinex Zero 25k",
+                "symbol": "GC=F",
+                "direction": "LONG",
+                "entry_price": "2650.0",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.03",
+                "point_value": "86.0",
+                "sl_price": "2640.0",
+                "current_sl": "2650.5",
+                "tp_price": "2690.0",
+                "planned_risk_eur": "25.80",
+                "current_risk_eur": "0.00",
+                "status": "CLOSED",
+                "pnl_eur": "80.00",
+            },
+            {
+                "id": "230001",
+                "account_name": "Darwinex Zero 25k",
+                "symbol": "GC=F",
+                "direction": "LONG",
+                "entry_price": "2650.0",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.07",
+                "point_value": "86.0",
+                "sl_price": "2640.0",
+                "current_sl": "2650.5",
+                "tp_price": "2690.0",
+                "planned_risk_eur": "60.20",
+                "current_risk_eur": "0.00",
+                "status": "OPEN",
+                "pnl_eur": "0.0",
+            },
+            {
+                "id": "230002_SO1",
+                "account_name": "Darwinex Zero 25k",
+                "symbol": "CL=F",
+                "direction": "LONG",
+                "entry_price": "72.0",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.03",
+                "point_value": "86.0",
+                "sl_price": "71.0",
+                "current_sl": "72.1",
+                "tp_price": "75.5",
+                "planned_risk_eur": "25.80",
+                "current_risk_eur": "0.00",
+                "status": "CLOSED",
+                "pnl_eur": "80.00",
+            },
+            {
+                "id": "230099",
+                "account_name": "Darwinex Zero 25k",
+                "symbol": "CL=F",
+                "direction": "LONG",
+                "entry_price": "72.0",
+                "currency": "€",
+                "fx_rate": "1.0",
+                "position_size": "0.07",
+                "point_value": "86.0",
+                "sl_price": "71.0",
+                "current_sl": "72.1",
+                "tp_price": "75.5",
+                "planned_risk_eur": "60.20",
+                "current_risk_eur": "0.00",
+                "status": "OPEN",
+                "pnl_eur": "0.0",
+                "notes": "OrigID:230002",
+            },
+        ]
+        with open(t23_journal_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=t23_journal_header)
+            writer.writeheader()
+            for r in t23_d_rows:
+                full_r = {k: "" for k in t23_journal_header}
+                full_r.update(r)
+                writer.writerow(full_r)
+
+        t23_sent_msgs.clear()
+        t23_sync_cnt = await daemon.sync_broker_exits()
+        assert t23_sync_cnt == 2, f"Test 23d: Erwartet 2 geschlossene Trades, erhalten: {t23_sync_cnt}"
+
+        t23_rows_after = {}
+        with open(t23_journal_path, "r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                t23_rows_after[str(row.get("id", "")).strip()] = row
+
+        assert str(t23_rows_after["230001"].get("status", "")).strip().upper() == "CLOSED", "Test 23d (deal_count==2): 230001 nicht CLOSED!"
+        assert abs(float(t23_rows_after["230001"].get("pnl_eur", 0.0)) - 130.0) < 1e-6, (
+            f"Test 23d (deal_count==2): Erwartet 130.0 (210.0 - 80.0), erhalten: {t23_rows_after['230001'].get('pnl_eur')}"
+        )
+        assert str(t23_rows_after["230099"].get("status", "")).strip().upper() == "CLOSED", "Test 23d (deal_count==1): 230099 nicht CLOSED!"
+        assert abs(float(t23_rows_after["230099"].get("pnl_eur", 0.0)) - 130.0) < 1e-6, (
+            f"Test 23d (deal_count==1): Erwartet 130.0 ohne Abzug, erhalten: {t23_rows_after['230099'].get('pnl_eur')}"
+        )
+        assert len(t23_sent_msgs) == 2, f"Test 23d: Erwartet 2 Stufe-3-Meldungen, erhalten: {len(t23_sent_msgs)}"
+        assert any("<code>XAUUSD</code>" in m and "130.0 €" in m for m in t23_sent_msgs), (
+            f"Test 23d: Kanonisches Symbol XAUUSD oder 130.0 € fehlt in Stufe-3-Meldungen: {t23_sent_msgs}"
+        )
+        assert any("<code>XTIUSD</code>" in m and "Runner (Restposition nach Scale-Out, 0.07)" in m for m in t23_sent_msgs), (
+            f"Test 23d: Kanonisches Symbol XTIUSD oder OrigID-Runner-Scope fehlt in Stufe-3-Meldungen: {t23_sent_msgs}"
+        )
+
+        logging.info("Test 23: OrigID-Runner-Erkennung, Stufe-2b Kurs/R-Multiple, [DARWINEX]-Fallback & CSV-Scale-Out-Deduplizierung erfolgreich.")
+    finally:
+        t23_mod_globals["EXECUTOR_USER"] = orig_t23_executor_user
+        t23_mod_globals["MT5_ENABLED"] = orig_t23_mt5_enabled
+        t23_mod_globals["NT8_ENABLED"] = orig_t23_nt8_enabled
+        t23_mod_globals["MT5_AVAILABLE"] = orig_t23_mt5_available
+        t23_mod_globals["mt5"] = orig_t23_mt5_module
+        daemon._get_user_dir = orig_t23_get_user_dir
+        daemon.ftmo.connected = orig_t23_ftmo_connected
+        daemon.ftmo._resolve_broker_symbol = orig_t23_ftmo_resolve_sym
+        daemon.ftmo.modify_stop_loss = orig_t23_ftmo_modify_sl
+        daemon.ftmo.get_open_positions = orig_t23_ftmo_open_positions
+        daemon.ftmo.get_closed_deal_info = orig_t23_ftmo_closed_deal
+        daemon.reporter.send_message = orig_t23_rep_send
+        for sig_name in t23_created_sig_names:
+            for q_dir in (daemon.dir_pending, daemon.dir_processing, daemon.dir_executed, daemon.dir_rejected):
+                sig_art = q_dir / sig_name
+                if sig_art.exists():
+                    try:
+                        sig_art.unlink()
+                    except OSError:
+                        pass
+        shutil.rmtree(t23_tmp_dir, ignore_errors=True)
 
     logging.info("Beende Testbatterie, räume Tasks auf...")
     daemon.kill_event.set()
