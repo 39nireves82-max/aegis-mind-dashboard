@@ -680,6 +680,149 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
             return "M6E"
         return clean_sym
 
+    def _round_nt8_tick(self, symbol: str, price: float) -> float:
+        """Rundet Preise deterministisch auf die gültige CME-Tickgröße des jeweiligen Micro-Kontrakts."""
+        val = float(price)
+        clean_sym = self._resolve_micro_symbol(str(symbol or ""))
+        tick_specs = {
+            "M6E": (0.00005, 5),
+            "6E": (0.00005, 5),
+            "MNQ": (0.25, 2),
+            "NQ": (0.25, 2),
+            "MES": (0.25, 2),
+            "ES": (0.25, 2),
+            "MGC": (0.10, 2),
+            "GC": (0.10, 2),
+            "MCL": (0.01, 2),
+            "CL": (0.01, 2),
+            "MYM": (1.0, 0),
+            "YM": (1.0, 0),
+            "M2K": (0.10, 2),
+            "RTY": (0.10, 2),
+        }
+        spec = tick_specs.get(clean_sym)
+        if spec is None:
+            return round(val, 2)
+        tick_size, decimals = spec
+        rounded = round(round(val / tick_size) * tick_size, decimals)
+        return 0.0 if rounded == 0.0 else rounded
+
+    def _resolve_nt8_contract(self, symbol: str, ref_date=None) -> str:
+        """Berechnet deterministisch den aktiven CME-Kontrakt im NinjaTrader-Format '<SYMBOL> MM-YY'."""
+        from datetime import date, timedelta
+
+        raw_sym = str(symbol or "").strip().upper()
+        if not raw_sym:
+            return ""
+
+        explicit_match = re.match(r"^([A-Z0-9=]+)\s+(\d{2}-\d{2})$", raw_sym)
+        if explicit_match:
+            mm_part, yy_part = explicit_match.group(2).split("-")
+            if 1 <= int(mm_part) <= 12:
+                root_sym = self._resolve_micro_symbol(explicit_match.group(1))
+                return f"{root_sym} {mm_part}-{yy_part}"
+
+        clean_sym = self._resolve_micro_symbol(raw_sym)
+        if not clean_sym:
+            return ""
+
+        if ref_date is None:
+            ref_d = datetime.now(timezone.utc).date()
+        elif isinstance(ref_date, datetime):
+            ref_d = ref_date.date()
+        elif isinstance(ref_date, date):
+            ref_d = ref_date
+        else:
+            ref_d = datetime.fromisoformat(str(ref_date).strip().replace("Z", "+00:00")).date()
+
+        def _nth_weekday(y: int, m: int, weekday: int, n: int) -> date:
+            first_day = date(y, m, 1)
+            offset = (weekday - first_day.weekday()) % 7
+            return date(y, m, 1 + offset + 7 * (n - 1))
+
+        if clean_sym in ("M6E", "MNQ", "MES", "MYM", "M2K"):
+            q_months = (3, 6, 9, 12)
+            cand_year = ref_d.year
+            cand_idx = 0
+            for idx, qm in enumerate(q_months):
+                if qm >= ref_d.month:
+                    cand_idx = idx
+                    break
+            else:
+                cand_year += 1
+                cand_idx = 0
+
+            while True:
+                cand_month = q_months[cand_idx]
+                if clean_sym == "M6E":
+                    third_wed = _nth_weekday(cand_year, cand_month, 2, 3)
+                    expiry = third_wed - timedelta(days=2)
+                else:
+                    expiry = _nth_weekday(cand_year, cand_month, 4, 3)
+
+                if (expiry - ref_d).days >= 10:
+                    return f"{clean_sym} {cand_month:02d}-{cand_year % 100:02d}"
+
+                cand_idx += 1
+                if cand_idx >= len(q_months):
+                    cand_idx = 0
+                    cand_year += 1
+
+        if clean_sym == "MCL":
+            cand_year = ref_d.year
+            cand_month = ref_d.month
+            while True:
+                if cand_month == 1:
+                    prev_year, prev_month = cand_year - 1, 12
+                else:
+                    prev_year, prev_month = cand_year, cand_month - 1
+
+                anchor = date(prev_year, prev_month, 25)
+                if anchor.weekday() == 5:
+                    anchor -= timedelta(days=1)
+                elif anchor.weekday() == 6:
+                    anchor -= timedelta(days=2)
+
+                expiry = anchor
+                bus_days = 0
+                while bus_days < 3:
+                    expiry -= timedelta(days=1)
+                    if expiry.weekday() < 5:
+                        bus_days += 1
+
+                if (expiry - ref_d).days >= 7:
+                    return f"{clean_sym} {cand_month:02d}-{cand_year % 100:02d}"
+
+                cand_month += 1
+                if cand_month > 12:
+                    cand_month = 1
+                    cand_year += 1
+
+        if clean_sym == "MGC":
+            mgc_months = (2, 4, 6, 8, 10, 12)
+            cand_year = ref_d.year
+            cand_idx = 0
+            for idx, gm in enumerate(mgc_months):
+                if gm >= ref_d.month:
+                    cand_idx = idx
+                    break
+            else:
+                cand_year += 1
+                cand_idx = 0
+
+            while True:
+                cand_month = mgc_months[cand_idx]
+                first_of_delivery = date(cand_year, cand_month, 1)
+                if (first_of_delivery - ref_d).days >= 5:
+                    return f"{clean_sym} {cand_month:02d}-{cand_year % 100:02d}"
+
+                cand_idx += 1
+                if cand_idx >= len(mgc_months):
+                    cand_idx = 0
+                    cand_year += 1
+
+        return clean_sym
+
     def __init__(self, execution_timeout: float = NT8_EXECUTION_TIMEOUT):
         self.host = NT8_HOST
         self.port = NT8_PORT
@@ -1075,19 +1218,48 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
                     f"Asset-Zielabstand gesetzt -> TP: {tp_price} (SL unverändert: {sl_price})"
                 )
 
+        contract_sym = self._resolve_nt8_contract(symbol)
+
+        if sl_price > 0.0 and self.connected:
+            live_quote = await self.get_quote(clean_sym, account_id)
+            if isinstance(live_quote, dict):
+                q_bid = _parse_float_safe(live_quote.get("bid"), fallback=0.0)
+                q_ask = _parse_float_safe(live_quote.get("ask"), fallback=0.0)
+                q_last = _parse_float_safe(live_quote.get("last"), fallback=0.0)
+                if dir_upper == "LONG":
+                    guard_price = q_bid if q_bid > 0.0 else (q_last if q_last > 0.0 else q_ask)
+                else:
+                    guard_price = q_ask if q_ask > 0.0 else (q_last if q_last > 0.0 else q_bid)
+
+                if guard_price > 0.0:
+                    live_sl_invalid = (
+                        (dir_upper == "LONG" and sl_price >= guard_price)
+                        or (dir_upper == "SHORT" and sl_price <= guard_price)
+                    )
+                    if live_sl_invalid:
+                        reason_msg = (
+                            f"INVALID_STOP_LOSS_LIVE_TICK: SL ({sl_price}) verletzt aktuellen NT8 Live-Kurs "
+                            f"(Dir={dir_upper}, Guard-Kurs={guard_price}, Instrument={contract_sym}) – Order nicht gesendet"
+                        )
+                        logging.error(f"NinjaTraderAdapter: Order für {contract_sym} abgewiesen. {reason_msg}")
+                        return {
+                            "status": "FAILED",
+                            "reason": reason_msg
+                        }
+
         correlation_id = str(uuid.uuid4())
         cmd = {
             "command": "PLACE_ORDER",
             "correlation_id": correlation_id,
             "account": account_id,
-            "instrument": clean_sym,
+            "instrument": contract_sym,
             "direction": dir_upper,
             "qty": int(qty),
             "sl_price": float(sl_price),
             "tp_price": float(tp_price)
         }
         # PHASE 1: Sende PLACE_ORDER und warte auf synchrone SUBMITTED-Quittung inkl. oco_id
-        logging.info(f"NinjaTraderAdapter: [Phase 1] Sende Bracket Order für {symbol} auf {account_id} an NT8 (correlation_id={correlation_id})...")
+        logging.info(f"NinjaTraderAdapter: [Phase 1] Sende Bracket Order für {symbol} ({contract_sym}) auf {account_id} an NT8 (correlation_id={correlation_id})...")
         res = await self._send_command(cmd)
 
         status = res.get("status", "UNKNOWN")
@@ -1149,12 +1321,12 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
         if not account_id or account_id in ["AUTO_ROUTED", "DEMO_SPOOLER", "AUTO"]:
             account_id = NT8_ACCOUNT
 
-        clean_sym = self._resolve_micro_symbol(symbol)
+        contract_sym = self._resolve_nt8_contract(symbol)
         correlation_id = str(uuid.uuid4())
         cmd = {
             "command": "FLATTEN_POSITION",
             "account": account_id,
-            "instrument": clean_sym,
+            "instrument": contract_sym,
             "correlation_id": correlation_id
         }
         res = await self._send_command(cmd)
@@ -1229,10 +1401,11 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
         if not clean_sym:
             return None
 
+        contract_sym = self._resolve_nt8_contract(str(symbol or ""))
         cmd = {
             "command": "GET_QUOTE",
             "account": account_id,
-            "instrument": clean_sym,
+            "instrument": contract_sym,
             "correlation_id": str(uuid.uuid4()),
         }
         res = await self._send_command(cmd, timeout=3.0)
@@ -1259,13 +1432,13 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
         if close_qty <= 0:
             return {"status": "FAILED", "reason": "INVALID_PARTIAL_QTY"}
 
-        clean_sym = self._resolve_micro_symbol(symbol)
+        contract_sym = self._resolve_nt8_contract(symbol)
         correlation_id = str(uuid.uuid4())
         cmd = {
             "command": "PLACE_ORDER",
             "correlation_id": correlation_id,
             "account": account_id,
-            "instrument": clean_sym,
+            "instrument": contract_sym,
             "direction": close_dir,
             "qty": close_qty,
             "sl_price": 0.0,
@@ -1295,11 +1468,11 @@ class NinjaTraderAdapter(BaseBrokerAdapter):
         if not account_id or account_id in ["AUTO_ROUTED", "DEMO_SPOOLER", "AUTO"]:
             account_id = NT8_ACCOUNT
 
-        clean_sym = self._resolve_micro_symbol(symbol)
+        contract_sym = self._resolve_nt8_contract(symbol)
         cmd = {
             "command": "MODIFY_ORDER",
             "account": account_id,
-            "instrument": clean_sym,
+            "instrument": contract_sym,
             "stop_price": float(new_sl),
             "new_sl": float(new_sl)
         }
@@ -3186,7 +3359,7 @@ class ExecutorDaemon:
 
         cand_ids = [cid for cid in (trade_id, orig_id) if cid]
         is_runner = False
-        if trade_id and "_SO" in trade_id:
+        if trade_id and re.search(r"_SO\d+(?:$|_)", trade_id):
             is_runner = True
         elif cand_ids and all_rows:
             prefixes = tuple(f"{cid}_SO" for cid in cand_ids)
@@ -4017,6 +4190,136 @@ class ExecutorDaemon:
             except asyncio.TimeoutError:
                 pass
 
+    async def _fetch_nt8_live_quote_levels(
+        self,
+        symbol: str,
+        account_id: str,
+        direction: str
+    ) -> tuple[float, float, bool]:
+        """Ermittelt Entry- und Stop-Guard-Marktkurs für NT8 (GET_QUOTE -> NT8-Positionen -> <=30s Snapshot)."""
+        dir_upper = str(direction or "LONG").strip().upper()
+        sym_str = str(symbol or "").strip()
+        clean_sym = self.nt8._resolve_micro_symbol(sym_str)
+        orig_upper = sym_str.upper()
+        mapped_sym = self.nt8.YFINANCE_MAPPING.get(clean_sym, clean_sym)
+
+        def _extract_levels(q_bid: float, q_ask: float, q_last: float) -> tuple[float, float, bool]:
+            if q_bid <= 0.0 and q_ask <= 0.0 and q_last <= 0.0:
+                return 0.0, 0.0, False
+            if dir_upper == "LONG":
+                entry_px = q_ask if q_ask > 0.0 else (q_last if q_last > 0.0 else q_bid)
+                guard_px = q_bid if q_bid > 0.0 else (q_last if q_last > 0.0 else q_ask)
+            else:
+                entry_px = q_bid if q_bid > 0.0 else (q_last if q_last > 0.0 else q_ask)
+                guard_px = q_ask if q_ask > 0.0 else (q_last if q_last > 0.0 else q_bid)
+            return float(entry_px), float(guard_px), (entry_px > 0.0)
+
+        if NT8_ENABLED and self.nt8.connected:
+            try:
+                quote = await self.nt8.get_quote(sym_str, account_id)
+                if isinstance(quote, dict):
+                    q_bid = _parse_float_safe(quote.get("bid"), fallback=0.0)
+                    q_ask = _parse_float_safe(quote.get("ask"), fallback=0.0)
+                    q_last = _parse_float_safe(quote.get("last"), fallback=0.0)
+                    entry_px, guard_px, ok = _extract_levels(q_bid, q_ask, q_last)
+                    if ok:
+                        return entry_px, guard_px, True
+            except Exception as quote_err:
+                logging.warning(f"NT8 Live-Quote Abruf für {sym_str} fehlgeschlagen: {quote_err}")
+
+            try:
+                nt8_pos_list = await self.nt8.get_open_positions(account_id)
+                if nt8_pos_list:
+                    for pos in nt8_pos_list:
+                        if not isinstance(pos, dict):
+                            continue
+                        raw_pos_sym = str(pos.get("instrument") or pos.get("symbol") or "").strip()
+                        if not raw_pos_sym:
+                            continue
+                        if self.nt8._resolve_micro_symbol(raw_pos_sym) == clean_sym:
+                            for field in ("price", "market_price", "last_price"):
+                                cand_px = _parse_float_safe(pos.get(field), fallback=0.0)
+                                if cand_px > 0.0:
+                                    return float(cand_px), float(cand_px), True
+            except Exception as pos_err:
+                logging.warning(f"NT8 Positionskurs-Fallback für {sym_str} fehlgeschlagen: {pos_err}")
+
+        if NT8_ENABLED:
+            snap_path = self._get_user_dir() / "fleet_snapshot.json"
+            if snap_path.exists():
+                try:
+                    with open(snap_path, "r", encoding="utf-8") as f:
+                        snap_data = json.load(f)
+                    snap_ts_str = snap_data.get("timestamp") or snap_data.get("updated_at")
+                    if snap_ts_str:
+                        snap_dt = datetime.fromisoformat(str(snap_ts_str).replace("Z", "+00:00"))
+                        if snap_dt.tzinfo is None:
+                            snap_dt = snap_dt.replace(tzinfo=timezone.utc)
+                        snap_age = (datetime.now(timezone.utc) - snap_dt).total_seconds()
+                        if snap_age <= 30.0:
+                            lp_map = snap_data.get("live_prices", {})
+                            if isinstance(lp_map, dict):
+                                px_entry = (
+                                    lp_map.get(clean_sym)
+                                    or lp_map.get(orig_upper)
+                                    or lp_map.get(mapped_sym)
+                                )
+                                if isinstance(px_entry, dict):
+                                    q_bid = _parse_float_safe(px_entry.get("bid"), fallback=0.0)
+                                    q_ask = _parse_float_safe(px_entry.get("ask"), fallback=0.0)
+                                    q_last = _parse_float_safe(px_entry.get("last"), fallback=0.0)
+                                    entry_px, guard_px, ok = _extract_levels(q_bid, q_ask, q_last)
+                                    if ok:
+                                        return entry_px, guard_px, True
+                except Exception as snap_err:
+                    logging.warning(f"NT8 Snapshot-Livekurs-Fallback für {sym_str} fehlgeschlagen: {snap_err}")
+
+        return 0.0, 0.0, False
+
+    def _project_nt8_basis_levels(
+        self,
+        symbol: str,
+        direction: str,
+        orig_entry: float,
+        orig_sl: float,
+        orig_tp: float,
+        live_entry_px: float
+    ) -> tuple[float, float]:
+        """Projiziert SL/TP-Abstände bei Basisversatz zwischen Signal-Feed und NT8-Kontrakt auf live_entry_px."""
+        dir_upper = str(direction or "LONG").strip().upper()
+        o_entry = float(orig_entry or 0.0)
+        o_sl = float(orig_sl or 0.0)
+        o_tp = float(orig_tp or 0.0)
+        l_entry = float(live_entry_px or 0.0)
+
+        new_sl = o_sl
+        new_tp = o_tp
+
+        if l_entry > 0.0 and o_entry > 0.0 and abs(l_entry - o_entry) > 1e-9:
+            sl_dist = ((o_entry - o_sl) if dir_upper == "LONG" else (o_sl - o_entry)) if o_sl > 0.0 else 0.0
+            tp_dist = ((o_tp - o_entry) if dir_upper == "LONG" else (o_entry - o_tp)) if o_tp > 0.0 else 0.0
+
+            if dir_upper == "LONG":
+                if o_sl > 0.0:
+                    new_sl = self.nt8._round_nt8_tick(symbol, l_entry - sl_dist)
+                if o_tp > 0.0:
+                    new_tp = self.nt8._round_nt8_tick(symbol, l_entry + tp_dist)
+            elif dir_upper == "SHORT":
+                if o_sl > 0.0:
+                    new_sl = self.nt8._round_nt8_tick(symbol, l_entry + sl_dist)
+                if o_tp > 0.0:
+                    new_tp = self.nt8._round_nt8_tick(symbol, l_entry - tp_dist)
+
+            clean_sym = self.nt8._resolve_micro_symbol(str(symbol or ""))
+            basis_diff = l_entry - o_entry
+            logging.info(
+                f"NT8 Basisversatz-Projektion [{symbol} -> {clean_sym or symbol} | {dir_upper}]: "
+                f"Signal(Entry={o_entry}, SL={o_sl}, TP={o_tp}) -> "
+                f"NT8(Entry={l_entry}, SL={new_sl}, TP={new_tp}, Basis={basis_diff:+.5f})"
+            )
+
+        return float(new_sl), float(new_tp)
+
     async def process_signal(
         self,
         account_type: str,
@@ -4287,6 +4590,67 @@ class ExecutorDaemon:
             f"DailyBuf={live_state.get('daily_buffer', 0.0):,.2f} | "
             f"MaxDdBuf={live_state.get('max_dd_buffer', 0.0):,.2f}"
         )
+
+        if account_type in ("eod_futures", "apex"):
+            dir_upper = str(direction).strip().upper()
+            orig_sig_entry = float(entry or 0.0)
+            orig_sig_sl = float(sl or 0.0)
+            orig_sig_tp = float(tp or 0.0)
+            c_price = float(c_price or 0.0)
+            sl = orig_sig_sl
+            tp = orig_sig_tp
+
+            live_entry_px, stop_guard_px, has_live_quote = await self._fetch_nt8_live_quote_levels(
+                symbol, account_id, dir_upper
+            )
+            if has_live_quote and live_entry_px > 0.0:
+                sl, tp = self._project_nt8_basis_levels(
+                    symbol, dir_upper, orig_sig_entry, orig_sig_sl, orig_sig_tp, live_entry_px
+                )
+                c_price = live_entry_px
+                entry = live_entry_px
+
+            if c_price <= 0.0 or sl <= 0.0:
+                breach_reason = f"Ungültiger Kurs oder Stop-Loss vor RESONO (Kurs={c_price}, SL={sl})"
+                logging.warning(f"{account_type.upper()} Pre-RESONO Veto [{symbol}]: {breach_reason}")
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
+
+            sl_breached_long = (
+                dir_upper == "LONG"
+                and (c_price <= sl or (has_live_quote and stop_guard_px > 0.0 and stop_guard_px <= sl))
+            )
+            sl_breached_short = (
+                dir_upper == "SHORT"
+                and (c_price >= sl or (has_live_quote and stop_guard_px > 0.0 and stop_guard_px >= sl))
+            )
+            if sl_breached_long or sl_breached_short:
+                breach_reason = (
+                    f"Stop-Loss bereits durchbrochen (Kurs={c_price:.5f}, "
+                    f"Guard={stop_guard_px:.5f}, SL={sl:.5f}, Dir={dir_upper})"
+                )
+                logging.warning(f"{account_type.upper()} Pre-RESONO Veto [{symbol}]: {breach_reason}")
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
+
+            raw_pts = abs(c_price - sl)
+            if clean_target_sym == "M6E" and raw_pts + 1e-9 < 0.00050:
+                actual_pips = raw_pts / 0.0001
+                min_sl_reason = (
+                    f"Physischer Mindest-Stop-Abstand von 5.0 Pips unterschritten "
+                    f"(Aktuell={actual_pips:.2f} Pips, Kurs={c_price:.5f}, SL={sl:.5f})"
+                )
+                logging.warning(f"{account_type.upper()} Pre-RESONO Veto [{symbol}]: {min_sl_reason}")
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type)
+                return {"status": "DENIED", "resono_status": "VETO_MIN_SL_DISTANCE", "reason": min_sl_reason}
+
+            stop_distance = raw_pts
+            signal_data["current_price"] = c_price
+            signal_data["entry_price"] = entry
+            signal_data["sl_price"] = sl
+            signal_data["tp_price"] = tp
+            signal_data["stop_distance_points"] = stop_distance
+            signal_data["stop_loss_distance"] = stop_distance
 
         if account_type == "apex":
             resolved_phase = "funded_pa" if "PA" in str(account_id).upper() else "evaluation"
@@ -4709,6 +5073,32 @@ class ExecutorDaemon:
         adapter = self.active_adapters.get(account_type)
         order_res = {"status": "FAILED", "reason": "No adapter configured"}
         if adapter:
+            if account_type in ("eod_futures", "apex") and adapter is self.nt8 and NT8_ENABLED and self.nt8.connected:
+                try:
+                    pre_quote = await self.nt8.get_quote(symbol, account_id)
+                except Exception as pre_q_err:
+                    logging.warning(f"Pre-Order NT8 Live-Tick-Check für {symbol} fehlgeschlagen: {pre_q_err}")
+                    pre_quote = None
+                if isinstance(pre_quote, dict):
+                    pre_bid = _parse_float_safe(pre_quote.get("bid"), fallback=0.0)
+                    pre_ask = _parse_float_safe(pre_quote.get("ask"), fallback=0.0)
+                    pre_last = _parse_float_safe(pre_quote.get("last"), fallback=0.0)
+                    pre_dir = str(direction).strip().upper()
+                    if pre_dir == "LONG":
+                        guard_px = pre_bid if pre_bid > 0.0 else (pre_last if pre_last > 0.0 else pre_ask)
+                    else:
+                        guard_px = pre_ask if pre_ask > 0.0 else (pre_last if pre_last > 0.0 else pre_bid)
+                    if guard_px > 0.0 and (
+                        (pre_dir == "LONG" and guard_px <= float(sl))
+                        or (pre_dir == "SHORT" and guard_px >= float(sl))
+                    ):
+                        pre_breach_reason = (
+                            f"Pre-Order Live-Tick Stop-Guard ausgelöst: SL ({sl}) verletzt "
+                            f"frischen NT8-Kurs ({guard_px}, Dir={pre_dir})"
+                        )
+                        logging.warning(f"PRE-ORDER GUARD VETO [{account_type.upper()} | {symbol}]: {pre_breach_reason}")
+                        return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": pre_breach_reason}
+
             order_res = await adapter.place_bracket_order(account_id, symbol, direction, allocated_qty, entry, sl, tp)
             if account_type == "darwinex" and isinstance(order_res, dict):
                 order_res["point_value_account_ccy"] = float(pt_val)
@@ -5765,6 +6155,18 @@ class ExecutorDaemon:
                             signal_payload["expires_at"] = expires_at_ts
                             signal_payload["status"] = "AWAITING_APPROVAL"
 
+                            if raw_acc_type in ("eod_futures", "apex") and entry_val > 0.0:
+                                live_entry_t0, _, has_quote_t0 = await self._fetch_nt8_live_quote_levels(
+                                    safe_symbol, safe_account, safe_direction
+                                )
+                                if has_quote_t0 and live_entry_t0 > 0.0:
+                                    basis_offset_t0 = round(live_entry_t0 - entry_val, 6)
+                                    signal_payload["nt8_basis_offset"] = basis_offset_t0
+                                    logging.info(
+                                        f"SEMI_AUTO T0-Basisversatz fixiert [{safe_symbol} | {safe_direction}]: "
+                                        f"NT8={live_entry_t0}, Signal={entry_val}, nt8_basis_offset={basis_offset_t0:+.6f}"
+                                    )
+
                             tg_res = await self._send_semi_auto_approval_prompt(signal_payload, approval_id, expires_at_ts)
                             if isinstance(tg_res, dict):
                                 tg_result = tg_res.get("result")
@@ -6686,6 +7088,30 @@ class ExecutorDaemon:
         sl_val = _parse_float_safe(sl_raw, fallback=0.0)
         tp_val = _parse_float_safe(tp_raw, fallback=0.0)
         max_limit_val = _parse_float_safe(signal_payload.get("max_limit_price"), fallback=0.0)
+
+        if not is_sim and acc_type in ("eod_futures", "apex"):
+            import math
+            raw_basis_offset = signal_payload.get("nt8_basis_offset")
+            basis_offset = 0.0
+            if raw_basis_offset is not None and not isinstance(raw_basis_offset, bool):
+                try:
+                    parsed_offset = float(str(raw_basis_offset).strip())
+                    if math.isfinite(parsed_offset):
+                        basis_offset = parsed_offset
+                except (ValueError, TypeError):
+                    basis_offset = 0.0
+
+            if basis_offset != 0.0:
+                if sl_val > 0.0:
+                    sl_val = self.nt8._round_nt8_tick(sym, sl_val + basis_offset)
+                if tp_val > 0.0:
+                    tp_val = self.nt8._round_nt8_tick(sym, tp_val + basis_offset)
+                if max_limit_val > 0.0:
+                    max_limit_val = self.nt8._round_nt8_tick(sym, max_limit_val + basis_offset)
+                logging.info(
+                    f"SEMI_AUTO NT8 T0-Basisversatz angewendet [{sym} | {direction}]: "
+                    f"nt8_basis_offset={basis_offset:+.6f} -> SL={sl_val}, TP={tp_val}, MaxLimit={max_limit_val}"
+                )
 
         crv_ok = True
         risk = (live_px - sl_val) if direction == "LONG" else (sl_val - live_px)
@@ -10065,7 +10491,10 @@ async def run_test_battery():
         assert len(t19_sent_cmds) == 1, f"Test 19a: Erwartet 1 _send_command Aufruf, erhalten: {len(t19_sent_cmds)}"
         assert t19_sent_cmds[0].get("command") == "GET_QUOTE", f"Test 19a: Falsches Kommando: {t19_sent_cmds[0]}"
         assert t19_sent_cmds[0].get("account") == "DEMO_NT8", f"Test 19a: Falsches Konto: {t19_sent_cmds[0]}"
-        assert t19_sent_cmds[0].get("instrument") == "MNQ", f"Test 19a: Falsches Instrument: {t19_sent_cmds[0]}"
+        t19_instr = str(t19_sent_cmds[0].get("instrument", ""))
+        assert t19_instr.startswith("MNQ ") and re.match(r"^MNQ \d{2}-\d{2}$", t19_instr), (
+            f"Test 19a: Falsches Instrument-Format (erwartet 'MNQ MM-YY'): {t19_sent_cmds[0]}"
+        )
         assert isinstance(t19_quote, dict), f"Test 19a: Erwartet Quote-Dictionary, erhalten: {t19_quote}"
         assert abs(t19_quote["last"] - 21500.25) < 1e-6, f"Test 19a: Falscher last-Kurs: {t19_quote}"
         assert abs(t19_quote["bid"] - 21500.00) < 1e-6, f"Test 19a: Falscher bid-Kurs: {t19_quote}"
@@ -11525,6 +11954,359 @@ async def run_test_battery():
                     except OSError:
                         pass
         shutil.rmtree(t23_tmp_dir, ignore_errors=True)
+
+    logging.info("--- STARTING TEST 24: CME-Kontraktmonate, NT8-Basisversatz, Pre-Order-Stop-Guard & M6E-5-Pip-Parität ---")
+    from datetime import date as t24_date
+    t24_mod_globals = globals()
+    t24_tmp_dir = script_dir / "users" / f"_test24_tmp_{uuid.uuid4().hex[:8]}"
+    orig_t24_nt8_enabled = t24_mod_globals["NT8_ENABLED"]
+    orig_t24_mt5_enabled = t24_mod_globals["MT5_ENABLED"]
+    orig_t24_nt8_account = t24_mod_globals["NT8_ACCOUNT"]
+    orig_t24_get_user_dir = daemon._get_user_dir
+    orig_t24_load_lab_cfg = daemon._load_lab_accounts_config
+    orig_t24_nt8_connected = daemon.nt8.connected
+    orig_t24_ftmo_connected = daemon.ftmo.connected
+    orig_t24_nt8_positions = daemon.nt8.get_open_positions
+    orig_t24_nt8_account_info = daemon.nt8.get_account_info
+    orig_t24_nt8_get_quote = daemon.nt8.get_quote
+    orig_t24_nt8_place_order = daemon.nt8.place_bracket_order
+    orig_t24_fetch_approval_px = daemon._fetch_fresh_live_price_for_approval
+    orig_t24_rep_send = daemon.reporter.send_message
+    orig_t24_ops_send = daemon.ops_reporter.send_message
+    orig_t24_ops_answer = daemon.ops_reporter.answer_callback_query
+    orig_t24_ops_edit = daemon.ops_reporter.edit_message_after_action
+
+    t24_created_files = []
+    t24_approval_ids = []
+    t24_order_calls = []
+
+    async def _mock_t24_noop(*args, **kwargs):
+        return True
+
+    async def _mock_t24_open_positions(acc_id: str):
+        return []
+
+    async def _mock_t24_account_info(acc_id: str = ""):
+        return {
+            "account": acc_id or "MFFU_TEST_24",
+            "currency": "USD",
+            "balance": 100000.0,
+            "equity": 100000.0,
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "daily_pnl": 0.0,
+        }
+
+    def _mock_t24_load_lab_cfg():
+        return (
+            {
+                "_key": "mffu_100k_t24",
+                "name": "MFFU 100k Test 24",
+                "broker": "mffu",
+                "account_type": "eod_futures",
+                "execution_mode": "SEMI_AUTO",
+                "risk_gear": "EVAL_TURBO",
+                "account_size": 100000.0,
+                "daily_loss_limit": 0.0,
+                "max_trailing_dd": 3000.0,
+            },
+            {},
+        )
+
+    async def _mock_t24_place_order(account_id, symbol, direction, qty, entry_price, sl_price, tp_price):
+        t24_order_calls.append({
+            "account_id": account_id,
+            "symbol": symbol,
+            "direction": direction,
+            "qty": qty,
+            "entry": float(entry_price),
+            "sl": float(sl_price),
+            "tp": float(tp_price),
+        })
+        return {
+            "status": "FILLED",
+            "order_id": f"T24_ORD_{len(t24_order_calls)}",
+            "price": float(entry_price),
+            "qty": int(qty),
+            "sl_price": float(sl_price),
+            "tp_price": float(tp_price),
+        }
+
+    try:
+        t24_tmp_dir.mkdir(parents=True, exist_ok=True)
+        t24_mod_globals["NT8_ENABLED"] = True
+        t24_mod_globals["MT5_ENABLED"] = False
+        t24_mod_globals["NT8_ACCOUNT"] = "MFFU_TEST_24"
+        daemon._get_user_dir = lambda username=None: t24_tmp_dir
+        daemon._load_lab_accounts_config = _mock_t24_load_lab_cfg
+        daemon.nt8.connected = True
+        daemon.ftmo.connected = False
+        daemon.nt8.get_open_positions = _mock_t24_open_positions
+        daemon.nt8.get_account_info = _mock_t24_account_info
+        daemon.nt8.place_bracket_order = _mock_t24_place_order
+        daemon.reporter.send_message = _mock_t24_noop
+        daemon.ops_reporter.send_message = _mock_t24_noop
+        daemon.ops_reporter.answer_callback_query = _mock_t24_noop
+        daemon.ops_reporter.edit_message_after_action = _mock_t24_noop
+
+        # Teil 24a: Dynamische CME-Kontraktmonate in NinjaTraderAdapter._resolve_nt8_contract
+        assert daemon.nt8._resolve_nt8_contract("6E=F", t24_date(2026, 12, 1)) == "M6E 12-26", "Test 24a: 6E=F am 2026-12-01 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("NQ=F", t24_date(2026, 12, 1)) == "MNQ 12-26", "Test 24a: NQ=F am 2026-12-01 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("6E=F", t24_date(2026, 12, 10)) == "M6E 03-27", "Test 24a: 6E=F am 2026-12-10 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("NQ=F", t24_date(2026, 12, 10)) == "MNQ 03-27", "Test 24a: NQ=F am 2026-12-10 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("CL=F", t24_date(2026, 12, 10)) == "MCL 01-27", "Test 24a: CL=F am 2026-12-10 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("GC=F", t24_date(2026, 12, 10)) == "MGC 02-27", "Test 24a: GC=F am 2026-12-10 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("CL=F", t24_date(2026, 12, 16)) == "MCL 02-27", "Test 24a: CL=F am 2026-12-16 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("GC=F", t24_date(2027, 1, 29)) == "MGC 04-27", "Test 24a: GC=F am 2027-01-29 fehlgeschlagen!"
+        assert daemon.nt8._resolve_nt8_contract("M6E 03-27", t24_date(2026, 12, 1)) == "M6E 03-27", "Test 24a: Explizite Monatsangabe M6E 03-27 fehlgeschlagen!"
+
+        # Teil 24b: Basisversatz-Projektion auf NT8-Quote in process_signal (CL=F)
+        t24_order_calls.clear()
+
+        async def _mock_t24b_quote(symbol: str, account_id: str = ""):
+            return {"symbol": "MCL", "bid": 78.48, "ask": 78.49, "last": 78.49}
+
+        daemon.nt8.get_quote = _mock_t24b_quote
+        res_t24b = await daemon.process_signal(
+            account_type="eod_futures",
+            account_id="MFFU_TEST_24",
+            symbol="CL=F",
+            direction="LONG",
+            qty=1,
+            entry=78.60,
+            sl=78.40,
+            tp=79.00,
+            current_price=78.60,
+            score=75,
+            setup_type="SETUP_B",
+            balance=100000.0,
+            account_size=100000.0,
+            trailing_threshold=97000.0,
+        )
+        assert res_t24b.get("status") == "APPROVED", f"Test 24b: Erwartet APPROVED für CL=F mit Basis-Projektion, erhalten: {res_t24b}"
+        assert len(t24_order_calls) == 1, f"Test 24b: Erwartet 1 place_bracket_order Aufruf, erhalten: {len(t24_order_calls)}"
+        assert abs(t24_order_calls[0]["entry"] - 78.49) < 1e-6, f"Test 24b: Erwartet Entry=78.49, erhalten: {t24_order_calls[0]}"
+        assert abs(t24_order_calls[0]["sl"] - 78.29) < 1e-6, f"Test 24b: Erwartet SL=78.29, erhalten: {t24_order_calls[0]}"
+        assert abs(t24_order_calls[0]["tp"] - 78.89) < 1e-6, f"Test 24b: Erwartet TP=78.89, erhalten: {t24_order_calls[0]}"
+
+        # Teil 24c: Pre-Order-Live-Tick-Stop-Guard unmittelbar vor place_bracket_order (MNQ)
+        t24_order_calls.clear()
+        t24c_quote_calls = {"n": 0}
+
+        async def _mock_t24c_quote(symbol: str, account_id: str = ""):
+            t24c_quote_calls["n"] += 1
+            if t24c_quote_calls["n"] == 1:
+                return {"symbol": "MNQ", "bid": 20999.75, "ask": 21000.0, "last": 21000.0}
+            return {"symbol": "MNQ", "bid": 20955.0, "ask": 20956.0, "last": 20955.5}
+
+        daemon.nt8.get_quote = _mock_t24c_quote
+        res_t24c = await daemon.process_signal(
+            account_type="eod_futures",
+            account_id="MFFU_TEST_24",
+            symbol="MNQ",
+            direction="LONG",
+            qty=1,
+            entry=21000.0,
+            sl=20960.0,
+            tp=21080.0,
+            current_price=21000.0,
+            score=75,
+            setup_type="SETUP_B",
+            balance=100000.0,
+            account_size=100000.0,
+            trailing_threshold=97000.0,
+        )
+        assert res_t24c.get("status") == "DENIED" and res_t24c.get("resono_status") == "VETO_SL_BREACHED", (
+            f"Test 24c: Erwartet DENIED/VETO_SL_BREACHED, erhalten: {res_t24c}"
+        )
+        assert len(t24_order_calls) == 0, f"Test 24c: place_bracket_order darf bei Pre-Order-Veto nicht aufgerufen werden: {t24_order_calls}"
+
+        # Teil 24d: 5,0-Pip-Mindest-SL-Parität für 6E=F / M6E
+        t24_order_calls.clear()
+
+        async def _mock_t24d_quote(symbol: str, account_id: str = ""):
+            return {"symbol": "M6E", "bid": 1.08495, "ask": 1.08500, "last": 1.08500}
+
+        daemon.nt8.get_quote = _mock_t24d_quote
+        res_t24d = await daemon.process_signal(
+            account_type="eod_futures",
+            account_id="MFFU_TEST_24",
+            symbol="6E=F",
+            direction="LONG",
+            qty=1,
+            entry=1.08500,
+            sl=1.08475,
+            tp=1.08600,
+            current_price=1.08500,
+            score=75,
+            setup_type="SETUP_B",
+            balance=100000.0,
+            account_size=100000.0,
+            trailing_threshold=97000.0,
+        )
+        assert res_t24d.get("status") == "DENIED" and res_t24d.get("resono_status") == "VETO_MIN_SL_DISTANCE", (
+            f"Test 24d: Erwartet DENIED/VETO_MIN_SL_DISTANCE bei 2.5 Pips, erhalten: {res_t24d}"
+        )
+        assert len(t24_order_calls) == 0, f"Test 24d: place_bracket_order darf bei < 5 Pips nicht aufgerufen werden: {t24_order_calls}"
+
+        # Teil 24e: SEMI_AUTO T0-Basisversatz vs. echte Slippage-Bremse
+        t24e_now = datetime.now(timezone.utc)
+        t24e_exp = t24e_now.timestamp() + 900.0
+
+        # Fall 1: Live-Kurs == Trigger + T0-Basisversatz (1.08900) -> kein falscher Slippage-Abbruch
+        t24_order_calls.clear()
+        t24e_ok_id = f"t24e_ok_{uuid.uuid4().hex[:8]}"
+        t24_approval_ids.append(t24e_ok_id)
+        t24e_ok_name = f"sig_{t24e_ok_id}.json"
+        t24_created_files.append(t24e_ok_name)
+        t24e_ok_path = daemon.dir_awaiting_approval / t24e_ok_name
+        t24e_ok_tmp = t24e_ok_path.with_suffix(".tmp")
+        with open(t24e_ok_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "action": "ENTRY",
+                "execution_mode": "SEMI_AUTO",
+                "status": "AWAITING_APPROVAL",
+                "approval_id": t24e_ok_id,
+                "expires_at": t24e_exp,
+                "timestamp": t24e_now.isoformat(),
+                "account_type": "eod_futures",
+                "account_id": "MFFU_TEST_24",
+                "symbol": "M6E",
+                "direction": "LONG",
+                "qty": 1,
+                "entry": 1.08500,
+                "current_price": 1.08500,
+                "sl_price": 1.08350,
+                "tp_price": 1.08800,
+                "max_limit_price": 1.08567,
+                "nt8_basis_offset": 0.00400,
+                "score": 75,
+                "setup_type": "SETUP_B",
+                "balance": 100000.0,
+                "account_size": 100000.0,
+                "trailing_threshold": 97000.0,
+                "username": EXECUTOR_USER,
+            }, f, indent=4)
+        t24e_ok_tmp.replace(t24e_ok_path)
+
+        async def _mock_t24e_ok_live_px(*args, **kwargs):
+            return 1.08900
+
+        async def _mock_t24e_ok_quote(symbol: str, account_id: str = ""):
+            return {"symbol": "M6E", "bid": 1.08895, "ask": 1.08900, "last": 1.08900}
+
+        daemon._fetch_fresh_live_price_for_approval = _mock_t24e_ok_live_px
+        daemon.nt8.get_quote = _mock_t24e_ok_quote
+
+        await daemon._handle_semi_auto_callback({
+            "id": "cb_t24e_ok",
+            "from": {"is_bot": False, "id": TELEGRAM_CHAT_ID},
+            "message": {"message_id": 2401, "chat": {"id": TELEGRAM_CHAT_ID}},
+            "data": f"semi_exec:{t24e_ok_id}",
+        })
+
+        t24e_ok_exec = daemon.dir_executed / t24e_ok_name
+        t24e_ok_rej = daemon.dir_rejected / t24e_ok_name
+        assert t24e_ok_exec.exists() and not t24e_ok_rej.exists(), (
+            f"Test 24e (Fall 1): Signal mit T0-Basisversatz wurde fälschlich abgewiesen (exec={t24e_ok_exec.exists()}, rej={t24e_ok_rej.exists()})!"
+        )
+        assert len(t24_order_calls) == 1, f"Test 24e (Fall 1): Erwartet 1 Broker-Order, erhalten: {len(t24_order_calls)}"
+        assert abs(t24_order_calls[0]["entry"] - 1.08900) < 1e-6, f"Test 24e (Fall 1): Falscher Entry: {t24_order_calls[0]}"
+        assert abs(t24_order_calls[0]["sl"] - 1.08750) < 1e-6, f"Test 24e (Fall 1): Falscher SL: {t24_order_calls[0]}"
+        assert abs(t24_order_calls[0]["tp"] - 1.09200) < 1e-6, f"Test 24e (Fall 1): Falscher TP: {t24_order_calls[0]}"
+
+        # Fall 2: Live-Kurs 1.09020 (+12 Pips echte adverse Slippage) -> SLIPPAGE_CRV_BREACH nach 04_rejected
+        t24_order_calls.clear()
+        t24e_slip_id = f"t24e_slip_{uuid.uuid4().hex[:8]}"
+        t24_approval_ids.append(t24e_slip_id)
+        t24e_slip_name = f"sig_{t24e_slip_id}.json"
+        t24_created_files.append(t24e_slip_name)
+        t24e_slip_path = daemon.dir_awaiting_approval / t24e_slip_name
+        t24e_slip_tmp = t24e_slip_path.with_suffix(".tmp")
+        with open(t24e_slip_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "action": "ENTRY",
+                "execution_mode": "SEMI_AUTO",
+                "status": "AWAITING_APPROVAL",
+                "approval_id": t24e_slip_id,
+                "expires_at": t24e_exp,
+                "timestamp": t24e_now.isoformat(),
+                "account_type": "eod_futures",
+                "account_id": "MFFU_TEST_24",
+                "symbol": "M6E",
+                "direction": "LONG",
+                "qty": 1,
+                "entry": 1.08500,
+                "current_price": 1.08500,
+                "sl_price": 1.08350,
+                "tp_price": 1.08800,
+                "max_limit_price": 1.08567,
+                "nt8_basis_offset": 0.00400,
+                "score": 75,
+                "setup_type": "SETUP_B",
+                "balance": 100000.0,
+                "account_size": 100000.0,
+                "trailing_threshold": 97000.0,
+                "username": EXECUTOR_USER,
+            }, f, indent=4)
+        t24e_slip_tmp.replace(t24e_slip_path)
+
+        async def _mock_t24e_slip_live_px(*args, **kwargs):
+            return 1.09020
+
+        daemon._fetch_fresh_live_price_for_approval = _mock_t24e_slip_live_px
+
+        await daemon._handle_semi_auto_callback({
+            "id": "cb_t24e_slip",
+            "from": {"is_bot": False, "id": TELEGRAM_CHAT_ID},
+            "message": {"message_id": 2402, "chat": {"id": TELEGRAM_CHAT_ID}},
+            "data": f"semi_exec:{t24e_slip_id}",
+        })
+
+        t24e_slip_rej = daemon.dir_rejected / t24e_slip_name
+        assert t24e_slip_rej.exists(), "Test 24e (Fall 2): Slippage-Signal liegt nicht in 04_rejected!"
+        with open(t24e_slip_rej, "r", encoding="utf-8") as f:
+            t24e_slip_data = json.load(f)
+        assert t24e_slip_data.get("rejection_reason") == "SLIPPAGE_CRV_BREACH", (
+            f"Test 24e (Fall 2): Erwartet SLIPPAGE_CRV_BREACH, erhalten: {t24e_slip_data.get('rejection_reason')}"
+        )
+        assert len(t24_order_calls) == 0, f"Test 24e (Fall 2): Slippage-Signal darf keine Broker-Order auslösen: {t24_order_calls}"
+
+        logging.info("Test 24: CME-Kontraktmonate, NT8-Basisversatz, Pre-Order-Stop-Guard, M6E-5-Pip-Parität & SEMI_AUTO T0-Offset erfolgreich.")
+    finally:
+        t24_mod_globals["NT8_ENABLED"] = orig_t24_nt8_enabled
+        t24_mod_globals["MT5_ENABLED"] = orig_t24_mt5_enabled
+        t24_mod_globals["NT8_ACCOUNT"] = orig_t24_nt8_account
+        daemon._get_user_dir = orig_t24_get_user_dir
+        daemon._load_lab_accounts_config = orig_t24_load_lab_cfg
+        daemon.nt8.connected = orig_t24_nt8_connected
+        daemon.ftmo.connected = orig_t24_ftmo_connected
+        daemon.nt8.get_open_positions = orig_t24_nt8_positions
+        daemon.nt8.get_account_info = orig_t24_nt8_account_info
+        daemon.nt8.get_quote = orig_t24_nt8_get_quote
+        daemon.nt8.place_bracket_order = orig_t24_nt8_place_order
+        daemon._fetch_fresh_live_price_for_approval = orig_t24_fetch_approval_px
+        daemon.reporter.send_message = orig_t24_rep_send
+        daemon.ops_reporter.send_message = orig_t24_ops_send
+        daemon.ops_reporter.answer_callback_query = orig_t24_ops_answer
+        daemon.ops_reporter.edit_message_after_action = orig_t24_ops_edit
+        for aid in t24_approval_ids:
+            daemon._processed_approvals.discard(aid)
+        for fname in t24_created_files:
+            for q_dir in (
+                daemon.dir_pending,
+                daemon.dir_processing,
+                daemon.dir_executed,
+                daemon.dir_rejected,
+                daemon.dir_awaiting_approval,
+            ):
+                art = q_dir / fname
+                if art.exists():
+                    try:
+                        art.unlink()
+                    except OSError:
+                        pass
+        shutil.rmtree(t24_tmp_dir, ignore_errors=True)
 
     logging.info("Beende Testbatterie, räume Tasks auf...")
     daemon.kill_event.set()

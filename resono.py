@@ -194,19 +194,31 @@ def evaluate_account_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, A
         else:
             base_max_risk = account_size * 0.0035 if active_gear == 'EVAL_TURBO' else account_size * 0.0025
 
+        max_contracts_cap = 15
+        for cap_key in ('max_contracts_cap', 'max_contracts'):
+            raw_cap = account_dict.get(cap_key)
+            if raw_cap is not None and not isinstance(raw_cap, bool):
+                try:
+                    parsed_cap = float(raw_cap)
+                    if math.isfinite(parsed_cap) and parsed_cap > 0.0:
+                        max_contracts_cap = max(1, math.floor(parsed_cap))
+                        break
+                except (ValueError, TypeError):
+                    pass
+
         if effective_ratio >= 0.60:
             allowed = True
             status_code = 'GREEN_FULL'
-            zone_cap = 3 if ticker == 'MNQ' else 2
+            zone_cap = max_contracts_cap
             max_trade_risk = base_max_risk
             ui_badge = f'🟢 Freigegeben ({zone_cap} {ticker})'
             ui_reason = f'Grüne Zone (Quote: {effective_ratio:.2f} | Gang: {active_gear}, Limit: {max_trade_risk:.2f} USD).'
         elif 0.32 <= effective_ratio < 0.60:
             allowed = True
             status_code = 'YELLOW_THROTTLED'
-            zone_cap = 1
+            zone_cap = min(1, max_contracts_cap)
             max_trade_risk = base_max_risk * 0.5
-            ui_badge = f'🟡 Schonmodus (1 {ticker})'
+            ui_badge = f'🟡 Schonmodus ({zone_cap} {ticker})'
             ui_reason = f'Gelbe Zone (Quote: {effective_ratio:.2f} | Gang: {active_gear}, Limit: {max_trade_risk:.2f} USD). Defensiver Schonmodus.'
         else:
             allowed = False
@@ -222,9 +234,9 @@ def evaluate_account_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, A
                 if max_dd_buffer > 0 and round(loss_per_contract, 6) <= round(erlaubtes_risiko, 6):
                     allowed = True
                     status_code = 'SNIPER_REHAB'
-                    zone_cap = 1
+                    zone_cap = min(1, max_contracts_cap)
                     max_trade_risk = erlaubtes_risiko
-                    ui_badge = f'🎯 Sniper-Reha (1 {ticker})'
+                    ui_badge = f'🎯 Sniper-Reha ({zone_cap} {ticker})'
                     ui_reason = f'Rote Zone Sniper (Gang: {active_gear}): Risiko {loss_per_contract:.2f} <= {erlaubtes_risiko:.2f}.'
 
         if allowed and round(loss_per_contract, 6) > round(max_trade_risk, 6):
@@ -236,6 +248,8 @@ def evaluate_account_risk(account_dict: Dict[str, Any], signal_dict: Dict[str, A
 
         risk_capped_qty = math.floor((max_trade_risk + 1e-9) / loss_per_contract) if loss_per_contract > 0 else 0
         max_contracts = min(zone_cap, risk_capped_qty) if allowed else 0
+        if allowed and risk_capped_qty > max_contracts and max_contracts == max_contracts_cap:
+            ui_reason += f' [Gedrosselt durch Micro-Kontrakt-Deckel: max. {max_contracts_cap} Kontrakte]'
     else:
         if effective_ratio >= 0.60:
             allowed = True
@@ -1127,6 +1141,25 @@ if __name__ == "__main__":
     assert res_2_open['allowed'] is False and res_2_open['status_code'] == 'VETO_OCCUPIED'
     assert res_mes['allowed'] is False and res_mes['status_code'] == 'UNAUTHORIZED_PROP_ASSET'
     print("[PASS] EOD-5: Belegungs-Deckel (max. 2 Futures, max. 1 pro Asset) & Whitelist (MES -> UNAUTHORIZED_PROP_ASSET)\n")
+
+    # EOD-6: Micro-Kontrakt-Deckel (Standard 15, Override 10, Gelbe Zone bleibt 1)
+    eod_sig_m6e_tight = {'symbol': 'M6E', 'stop_distance_points': 0.0008}
+    res_eod6_default = evaluate_account_risk(eod_acc_100k, eod_sig_m6e_tight)
+    assert res_eod6_default['allowed'] is True and res_eod6_default['status_code'] == 'GREEN_FULL'
+    assert res_eod6_default['trade_risk_usd'] == 10.0 and res_eod6_default['max_contracts'] == 15
+    assert 'Micro-Kontrakt-Deckel' in res_eod6_default['ui_reason'] and '15' in res_eod6_default['ui_reason']
+
+    res_eod6_override = evaluate_account_risk(dict(eod_acc_100k, max_contracts_cap=10), eod_sig_m6e_tight)
+    assert res_eod6_override['allowed'] is True and res_eod6_override['status_code'] == 'GREEN_FULL'
+    assert res_eod6_override['max_contracts'] == 10
+    assert 'Micro-Kontrakt-Deckel' in res_eod6_override['ui_reason'] and '10' in res_eod6_override['ui_reason']
+
+    eod_acc_100k_yellow = dict(eod_acc_100k, current_balance=98500.0, high_watermark=100000.0)
+    res_eod6_yellow = evaluate_account_risk(eod_acc_100k_yellow, eod_sig_m6e_tight)
+    assert res_eod6_yellow['allowed'] is True and res_eod6_yellow['status_code'] == 'YELLOW_THROTTLED'
+    assert res_eod6_yellow['max_contracts'] == 1
+    assert 'Micro-Kontrakt-Deckel' not in res_eod6_yellow['ui_reason']
+    print("[PASS] EOD-6: Micro-Kontrakt-Deckel (100k EVAL_TURBO M6E eng -> 15 statt 35 | Override -> 10 | Gelbe Zone -> 1)\n")
     print("=== DARWINEX PRÜFUNG (D-SCORE FIX-RISIKO & KLUMPENRISIKO-GUARD) ===\n")
 
     # D1: Konstantes Fix-Risiko für D-Score (100k Balance vs. 95.5k Drawdown -> identisch 500.0 USD & 2.5 Lots)
