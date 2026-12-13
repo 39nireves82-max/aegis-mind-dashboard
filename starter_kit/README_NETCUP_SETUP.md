@@ -14,7 +14,8 @@ Für einen regelkonformen Prop-Firm-Betrieb muss jeder VPS technisch und organis
    * **Haupt-Bot** (für Signale und Ausführungs-Meldungen) ➔ liefert `TELEGRAM_BOT_TOKEN`.
    * **Eigener Ops-Bot** (z. B. `@deinname_ops_control_bot` für `/status`, `/fleet`, `/kill`, `/unlock`, `/sim_semi` und 1-Tap-Freigaben) ➔ liefert `OPS_TELEGRAM_BOT_TOKEN`.
    * Beide Bots einmalig im eigenen Telegram-Chat mit `/start` aktivieren.
-4. **Eigene `TELEGRAM_CHAT_ID` ermitteln:** Z. B. über `@userinfobot` oder die Telegram-API `getUpdates` auslesen und notieren.
+4. **Eigene `TELEGRAM_CHAT_ID` ermitteln:** Eine bereits aus `invarix.de` bekannte Chat-ID kann direkt weiterverwendet werden (alternativ über `@userinfobot` oder die Telegram-API `getUpdates` auslesen und notieren).
+5. **Anbindung an `invarix.de` durch den INVARIX-Admin:** Der INVARIX-Admin hinterlegt auf `invarix.de` ein persönliches Mandanten-Telemetrie-Token und schaltet für den Benutzer unter **Konto/Lab ➔ Mandanten- & Benutzerverwaltung ➔ Befugnisse** die Bereiche **Prop-Desk** und **Flotten-Cockpit** frei.
 
 ---
 
@@ -57,7 +58,7 @@ Für einen regelkonformen Prop-Firm-Betrieb muss jeder VPS technisch und organis
    ```
 3. In NinjaTrader 8 **Neu ➔ NinjaScript-Editor** öffnen und mit **`F5`** kompilieren (muss ohne Fehler durchlaufen).
 4. Im **Control Center ➔ Log** prüfen, dass das Gateway auf **`127.0.0.1:50005`** lauscht.
-5. **Kontrakt-Rollover durchführen:** Unter **Tools ➔ Datenbankverwaltung (Database Management) ➔ Rollover** die aktuellen Front-Monate für **`MNQ`**, **`6E`**, **`CL`** und **`GC`** (bzw. zugehörige Micros) aktualisieren.
+5. **Kontrakt-Rollover durchführen:** Unter **Tools ➔ Datenbankverwaltung (Database Management) ➔ Rollover** die aktuellen Front-Monate für **`MNQ`**, **`M6E`**, **`MCL`** und **`MGC`** einrichten bzw. aktualisieren. Das `InvarixGateway` löst aktive Kontraktmonate anschließend dynamisch auf.
 6. **Hinweis zur Kontogröße in `ticker_config.json`:**
    * Bei einer **14-Tage-NT8-Demo** (Standard 50k): `"capital": 50000.0` und `"max_trailing_dd": 1500.0` eintragen.
    * Bei einer **MFFU 100k EOD-Challenge**: `"capital": 100000.0` und `"max_trailing_dd": 3000.0` belassen.
@@ -76,7 +77,7 @@ Für einen regelkonformen Prop-Firm-Betrieb muss jeder VPS technisch und organis
    * `rsi_alerts.env.template` ➔ `C:\Project Code\RSI Bot\.env`
    * `ticker_config.template.json` ➔ `C:\Project Code\Trading Dashboard\users\murli\ticker_config.json`
 3. Alle drei kopierten Dateien öffnen und sämtliche Platzhalter (`DEIN_...`) durch die eigenen Tokens, Chat-IDs und Kontonummern ersetzen.
-   * **Wichtig:** In `Trading Dashboard\.env` bleiben `TELEMETRY_ENDPOINT_URL` und `TELEMETRY_SECRET_TOKEN` auskommentiert/leer.
+   * **Telemetrie-Anbindung (`Trading Dashboard\.env`):** `TELEMETRY_ENDPOINT_URL` ist bereits auf `https://invarix.de/api/telemetry/fleet` eingetragen. Hier muss nur noch der persönliche `TELEMETRY_SECRET_TOKEN` vom INVARIX-Admin eingesetzt werden, damit das eigene Live-Flotten-Cockpit auf `invarix.de` aktualisiert wird.
 4. Die drei Batch-Dateien (`run_executor.bat`, `run_rsi_alerts.bat`, `disconnect_keepalive.bat`) aus `Trading Dashboard\starter_kit\` nach `C:\Project Code\` kopieren.
 
 ---

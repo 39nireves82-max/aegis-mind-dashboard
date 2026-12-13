@@ -21,6 +21,7 @@
             "capital": 100000.0,
             "daily_loss_limit": 0.0,
             "max_trailing_dd": 3000.0,
+            "max_contracts_cap": 15,
             "currency": "USD",
             "min_score": 60,
             "tickers": [
