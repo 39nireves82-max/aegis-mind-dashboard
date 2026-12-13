@@ -9833,6 +9833,7 @@ with tab_fleet:
         c1, c2, c3, c4 = st.columns(4)
 
         prop_accs = [fa for fa in fleet_accounts.values() if fa["class"] in ["apex", "eod_futures", "ftmo", "darwinex"]]
+        has_darwinex_acc = any(fa["class"] == "darwinex" for fa in prop_accs)
         red_count = sum(1 for fa in prop_accs if fa["zone"] == "RED")
         yellow_count = sum(1 for fa in prop_accs if fa["zone"] == "YELLOW")
         green_count = sum(1 for fa in prop_accs if fa["zone"] == "GREEN")
@@ -9869,22 +9870,39 @@ with tab_fleet:
         priv_open = sum(len(open_trades_fleet[aid]) for aid, fa in fleet_accounts.items() if fa["class"] == "private")
         usd_cluster_lbl = "🟡 USD-Cluster Belegt (1/1)" if usd_cluster_open_count >= 1 else "🟢 USD-Cluster Frei (0/1)"
 
-        c2.metric("Offene Positionen", f"{total_open_count}", f"FTMO: {ftmo_open} | Darwinex: {darwinex_open} | Futures: {apex_open} | Privat: {priv_open} | {usd_cluster_lbl}", delta_color="off")
+        c2_delta = (
+            f"FTMO: {ftmo_open} | Darwinex: {darwinex_open} | Futures: {apex_open} | Privat: {priv_open} | {usd_cluster_lbl}"
+            if has_darwinex_acc
+            else f"FTMO: {ftmo_open} | Futures: {apex_open} | Privat: {priv_open} | {usd_cluster_lbl}"
+        )
+        c2.metric("Offene Positionen", f"{total_open_count}", c2_delta, delta_color="off")
 
         util_pct = (total_active_risk_eur / total_fleet_buffer_eur * 100) if total_fleet_buffer_eur > 0 else 0.0
         c3.metric("Aktives Restrisiko (€)", f"{total_active_risk_eur:,.2f} €", f"Auslastung: {util_pct:.1f} % (von {total_fleet_buffer_eur:,.2f} €)", delta_color="inverse" if util_pct > 80 else "off")
 
-        total_eur_daily_pnl = daily_pnl_ftmo_eur + daily_pnl_darwinex_eur
-        c4.metric(
-            "Tages-PnL (Anbieter & Gesamt)",
-            f"EUR Gesamt: {total_eur_daily_pnl:+,.2f} €",
-            f"FTMO: {daily_pnl_ftmo_eur:+,.2f} € | Darwinex: {daily_pnl_darwinex_eur:+,.2f} € | MFFU: {daily_pnl_apex_usd:+,.2f} $",
-            delta_color="off",
-        )
-        c4.caption(
-            f"Realisiert: FTMO {realized_pnl_ftmo_eur:+,.2f} € | Darwinex {realized_pnl_darwinex_eur:+,.2f} € | MFFU {realized_pnl_futures_usd:+,.2f} $  \n"
-            f"Offen / Buch: FTMO {unrealized_pnl_ftmo_eur:+,.2f} € | Darwinex {unrealized_pnl_darwinex_eur:+,.2f} € | MFFU {unrealized_pnl_futures_usd:+,.2f} $"
-        )
+        if has_darwinex_acc:
+            total_eur_daily_pnl = daily_pnl_ftmo_eur + daily_pnl_darwinex_eur
+            c4.metric(
+                "Tages-PnL (Anbieter & Gesamt)",
+                f"EUR Gesamt: {total_eur_daily_pnl:+,.2f} €",
+                f"FTMO: {daily_pnl_ftmo_eur:+,.2f} € | Darwinex: {daily_pnl_darwinex_eur:+,.2f} € | MFFU: {daily_pnl_apex_usd:+,.2f} $",
+                delta_color="off",
+            )
+            c4.caption(
+                f"Realisiert: FTMO {realized_pnl_ftmo_eur:+,.2f} € | Darwinex {realized_pnl_darwinex_eur:+,.2f} € | MFFU {realized_pnl_futures_usd:+,.2f} $  \n"
+                f"Offen / Buch: FTMO {unrealized_pnl_ftmo_eur:+,.2f} € | Darwinex {unrealized_pnl_darwinex_eur:+,.2f} € | MFFU {unrealized_pnl_futures_usd:+,.2f} $"
+            )
+        else:
+            c4.metric(
+                "Tages-PnL (Anbieter & Gesamt)",
+                f"FTMO: {daily_pnl_ftmo_eur:+,.2f} €",
+                f"MFFU: {daily_pnl_apex_usd:+,.2f} $",
+                delta_color="off",
+            )
+            c4.caption(
+                f"Realisiert: FTMO {realized_pnl_ftmo_eur:+,.2f} € | MFFU {realized_pnl_futures_usd:+,.2f} $  \n"
+                f"Offen / Buch: FTMO {unrealized_pnl_ftmo_eur:+,.2f} € | MFFU {unrealized_pnl_futures_usd:+,.2f} $"
+            )
     
         st.markdown("---")
         st.subheader("⚖️ RESONO Puffer-Parität")
@@ -9903,7 +9921,7 @@ with tab_fleet:
                 if zone == "YELLOW": return "#F59E0B"
                 return "#EF4444"
 
-            def _build_bar_hover(fa, total_pct, surplus_pct):
+            def _build_bar_hover(fa, bar_pct):
                 if fa["class"] in ["apex", "eod_futures"]:
                     freeze_line = (
                         f"Trailing-DD: 🔒 Freeze (KO-Floor: {fa['ko_floor']:,.2f} {fa['currency']})"
@@ -9920,11 +9938,21 @@ with tab_fleet:
                     if fa["class"] == "darwinex"
                     else f"Tagespuffer: {fa['daily_buffer']:,.2f} {fa['currency']}"
                 )
-                surplus_line = f"<br>Puffer-Überschuss: +{surplus_pct:.1f} %" if surplus_pct > 0 else ""
+                eff_line = (
+                    f"D-Score-Puffer: {bar_pct:.1f} %"
+                    if fa["class"] == "darwinex"
+                    else f"Effektiv: {bar_pct:.1f} %"
+                )
+                frozen_surplus = max(0.0, fa["max_dd_buffer"] - fa["trail_dd"]) if fa["is_frozen"] else 0.0
+                freeze_plus_line = (
+                    f"<br>Freeze-Plus: +{frozen_surplus:,.2f} {fa['currency']}"
+                    if (fa["is_frozen"] and frozen_surplus >= 1.0)
+                    else ""
+                )
                 return (
                     f"<b>{fa['name']}</b>"
-                    f"<br>Effektiv: {total_pct:.1f} %"
-                    f"{surplus_line}"
+                    f"<br>{eff_line}"
+                    f"{freeze_plus_line}"
                     f"<br>{daily_line}"
                     f"<br>Max DD Puffer: {fa['max_dd_buffer']:,.2f} {fa['currency']}"
                     f"<br>{freeze_line}"
@@ -9932,26 +9960,27 @@ with tab_fleet:
                 )
             
             if ftmo_accs:
-                x_ftmo_base, x_ftmo_surplus, y_ftmo = [], [], []
-                texts_ftmo_base, texts_ftmo_surplus, hovers_ftmo = [], [], []
-                colors_ftmo, widths_ftmo_surplus = [], []
+                x_ftmo_base, y_ftmo = [], []
+                texts_ftmo_base, hovers_ftmo = [], []
+                colors_ftmo = []
                 for i, fa in enumerate(ftmo_accs):
-                    total_pct = max(0.0, fa["effective_ratio"] * 100.0)
-                    base_pct = min(100.0, total_pct)
-                    surplus_pct = max(0.0, total_pct - 100.0)
-                    freeze_suffix = " · 🔒 Freeze" if fa["is_frozen"] else ""
+                    bar_pct = min(100.0, max(0.0, fa["effective_ratio"] * 100.0))
                     live_equity = _safe_float(fa.get("equity"), 0.0)
                     curr_str = str(fa.get("currency", "")).strip()
                     equity_label = f"{live_equity:,.2f} {curr_str}".strip()
+                    freeze_suffix = ""
+                    if fa["is_frozen"]:
+                        freeze_suffix = " · 🔒 Freeze"
+                        frozen_surplus = max(0.0, fa["max_dd_buffer"] - fa["trail_dd"])
+                        if frozen_surplus >= 1.0:
+                            surplus_unit = f" {curr_str}" if curr_str else ""
+                            freeze_suffix += f" (+{frozen_surplus:,.0f}{surplus_unit} Plus)"
 
-                    x_ftmo_base.append(-base_pct)
-                    x_ftmo_surplus.append(-surplus_pct)
+                    x_ftmo_base.append(-bar_pct)
                     y_ftmo.append(y_labels[i])
-                    texts_ftmo_base.append(f"{fa['name']} · {equity_label} · {total_pct:.0f} %{freeze_suffix}")
-                    texts_ftmo_surplus.append(f"+{surplus_pct:.0f} %" if surplus_pct > 0 else "")
-                    hovers_ftmo.append(_build_bar_hover(fa, total_pct, surplus_pct))
+                    texts_ftmo_base.append(f"{fa['name']} · {equity_label} · {bar_pct:.0f} %{freeze_suffix}")
+                    hovers_ftmo.append(_build_bar_hover(fa, bar_pct))
                     colors_ftmo.append(get_zone_color(fa["zone"]))
-                    widths_ftmo_surplus.append(2.5 if surplus_pct > 0 else 0.0)
                 
                 fig.add_trace(go.Bar(
                     x=x_ftmo_base, y=y_ftmo, orientation='h',
@@ -9966,40 +9995,29 @@ with tab_fleet:
                     hovertemplate="%{hovertext}<extra></extra>",
                     name="FTMO / Forex-Desks (Basis)"
                 ))
-
-                fig.add_trace(go.Bar(
-                    x=x_ftmo_surplus, y=y_ftmo, orientation='h',
-                    marker=dict(color="#FBBF24", line=dict(color="#0B0F17", width=widths_ftmo_surplus)),
-                    text=texts_ftmo_surplus,
-                    texttemplate="%{text}",
-                    textposition="auto",
-                    textfont=dict(color="#0B0F17", size=12),
-                    hovertext=hovers_ftmo,
-                    hovertemplate="%{hovertext}<extra></extra>",
-                    name="FTMO / Forex-Desks (Überschuss)"
-                ))
             
             if apex_accs:
-                x_apex_base, x_apex_surplus, y_apex = [], [], []
-                texts_apex_base, texts_apex_surplus, hovers_apex = [], [], []
-                colors_apex, widths_apex_surplus = [], []
+                x_apex_base, y_apex = [], []
+                texts_apex_base, hovers_apex = [], []
+                colors_apex = []
                 for i, fa in enumerate(apex_accs):
-                    total_pct = max(0.0, fa["effective_ratio"] * 100.0)
-                    base_pct = min(100.0, total_pct)
-                    surplus_pct = max(0.0, total_pct - 100.0)
-                    freeze_suffix = " · 🔒 Freeze" if fa["is_frozen"] else ""
+                    bar_pct = min(100.0, max(0.0, fa["effective_ratio"] * 100.0))
                     live_equity = _safe_float(fa.get("equity"), 0.0)
                     curr_str = str(fa.get("currency", "")).strip()
                     equity_label = f"{live_equity:,.2f} {curr_str}".strip()
+                    freeze_suffix = ""
+                    if fa["is_frozen"]:
+                        freeze_suffix = " · 🔒 Freeze"
+                        frozen_surplus = max(0.0, fa["max_dd_buffer"] - fa["trail_dd"])
+                        if frozen_surplus >= 1.0:
+                            surplus_unit = f" {curr_str}" if curr_str else ""
+                            freeze_suffix += f" (+{frozen_surplus:,.0f}{surplus_unit} Plus)"
 
-                    x_apex_base.append(base_pct)
-                    x_apex_surplus.append(surplus_pct)
+                    x_apex_base.append(bar_pct)
                     y_apex.append(y_labels[i])
-                    texts_apex_base.append(f"{fa['name']} · {equity_label} · {total_pct:.0f} %{freeze_suffix}")
-                    texts_apex_surplus.append(f"+{surplus_pct:.0f} %" if surplus_pct > 0 else "")
-                    hovers_apex.append(_build_bar_hover(fa, total_pct, surplus_pct))
+                    texts_apex_base.append(f"{fa['name']} · {equity_label} · {bar_pct:.0f} %{freeze_suffix}")
+                    hovers_apex.append(_build_bar_hover(fa, bar_pct))
                     colors_apex.append(get_zone_color(fa["zone"]))
-                    widths_apex_surplus.append(2.5 if surplus_pct > 0 else 0.0)
                 
                 fig.add_trace(go.Bar(
                     x=x_apex_base, y=y_apex, orientation='h',
@@ -10015,24 +10033,12 @@ with tab_fleet:
                     name="Futures-Desks (Basis)"
                 ))
 
-                fig.add_trace(go.Bar(
-                    x=x_apex_surplus, y=y_apex, orientation='h',
-                    marker=dict(color="#FBBF24", line=dict(color="#0B0F17", width=widths_apex_surplus)),
-                    text=texts_apex_surplus,
-                    texttemplate="%{text}",
-                    textposition="auto",
-                    textfont=dict(color="#0B0F17", size=12),
-                    hovertext=hovers_apex,
-                    hovertemplate="%{hovertext}<extra></extra>",
-                    name="Futures-Desks (Überschuss)"
-                ))
-
-            max_axis = max([122.0] + [fa["effective_ratio"] * 100.0 + 18.0 for fa in prop_accs])
+            left_axis_title = "⬅️ FTMO & Darwinex / MT5 (Links)" if has_darwinex_acc else "⬅️ FTMO / Forex-Desks (Links)"
             
             fig.update_layout(
                 barmode="relative",
                 xaxis=dict(
-                    range=[-max_axis, max_axis],
+                    range=[-108.0, 108.0],
                     tickvals=[-100, -60, -30, 0, 32, 60, 100],
                     ticktext=["100 %", "60 %", "30 %", "0 % (Freeze)", "32 %", "60 %", "100 %"],
                     zeroline=True, zerolinewidth=3, zerolinecolor="#F8FAFC",
@@ -10046,7 +10052,7 @@ with tab_fleet:
                 margin=dict(l=10, r=10, t=45, b=30),
                 showlegend=False,
                 annotations=[
-                    dict(x=-60, y=1.14, xref="x", yref="paper", text="⬅️ FTMO & Darwinex / MT5 (Links)", showarrow=False, font=dict(color="#E2E8F0", size=14)),
+                    dict(x=-60, y=1.14, xref="x", yref="paper", text=left_axis_title, showarrow=False, font=dict(color="#E2E8F0", size=14)),
                     dict(x=60, y=1.14, xref="x", yref="paper", text="Futures-Desks (Rechts) ➡️", showarrow=False, font=dict(color="#E2E8F0", size=14))
                 ]
             )
@@ -10350,9 +10356,10 @@ with tab_fleet:
                         st.caption("⚪ Konto flat (0 offene Positionen)")
 
         with c_det_l:
-            st.markdown("### 🌍 FTMO & Darwinex (MT5-Desks)")
+            st.markdown("### 🌍 FTMO & Darwinex (MT5-Desks)" if has_darwinex_acc else "### 🌍 FTMO / Forex-Desks")
             if not ftmo_accs:
-                st.caption("Noch kein Live-Snapshot vom Netcup-Host." if snapshot_mode == "FALLBACK" else "Keine FTMO-/Darwinex-Konten im Snapshot.")
+                empty_left_caption = "Keine FTMO-/Darwinex-Konten im Snapshot." if has_darwinex_acc else "Keine FTMO-Konten im Snapshot."
+                st.caption("Noch kein Live-Snapshot vom Netcup-Host." if snapshot_mode == "FALLBACK" else empty_left_caption)
             for fa in ftmo_accs:
                 render_account_expander(fa, open_trades_fleet[fa["id"]])
             

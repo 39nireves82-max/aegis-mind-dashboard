@@ -304,7 +304,7 @@ for _handler in _root_logger.handlers:
 
 class TelegramReporter:
     """Asynchrones 4-Stufen-Telegram-Meldenetz (HTML)."""
-    DAEMON_PREFIX = f"⚙️ <b>[INVARIX EXECUTION DAEMON | {NODE_ORIGIN}]</b>\n"
+    DAEMON_PREFIX = "⚙️ <b>Dämon (INVARIX)</b>\n"
 
     @staticmethod
     def resolve_provider_tag(*hints: str) -> str:
@@ -322,9 +322,29 @@ class TelegramReporter:
         return "[INVARIX]"
 
     @classmethod
-    def build_daemon_prefix(cls, *hints: str) -> str:
-        provider_tag = cls.resolve_provider_tag(*hints)
-        return f"⚙️ <b>{provider_tag} [INVARIX EXECUTION DAEMON | {NODE_ORIGIN}]</b>\n"
+    def resolve_provider_name(cls, *hints: str) -> str:
+        tag = cls.resolve_provider_tag(*hints)
+        if tag == "[DARWINEX]":
+            return "Darwinex"
+        if tag == "[FTMO]":
+            return "FTMO"
+        if tag == "[MFFU EOD]":
+            return "MFFU EOD"
+        if tag == "[APEX]":
+            return "Apex"
+        return "INVARIX"
+
+    @classmethod
+    def build_daemon_prefix(cls, *hints: str, exec_mode: str = "") -> str:
+        provider_name = cls.resolve_provider_name(*hints)
+        norm_mode = str(exec_mode or "").strip().upper()
+        if norm_mode in ("LIVE_AUTO", "VOLLAUTO"):
+            return f"⚙️ <b>Dämon ({provider_name}) · Vollauto</b>\n"
+        if norm_mode in ("SEMI_AUTO", "SEMI-AUTO", "SEMIAUTO"):
+            return f"🟡 <b>Dämon ({provider_name}) · Semi-Auto</b>\n"
+        if norm_mode in ("CO_PILOT", "CO-PILOT", "COPILOT"):
+            return f"🔵 <b>Dämon ({provider_name}) · Co-Pilot</b>\n"
+        return f"⚙️ <b>Dämon ({provider_name})</b>\n"
 
     def __init__(self, token: str, chat_id: str):
         self.token = token
@@ -416,13 +436,23 @@ class TelegramReporter:
             logging.warning(f"Fehler bei answerCallbackQuery: {e}")
             return False
 
-    async def report_step_1_signal(self, symbol: str, direction: str, resono_status: str, account_type: str):
-        prefix = self.build_daemon_prefix(account_type)
-        msg = f"{prefix}🔍 <b>Stufe 1: Signal & Risiko-Check</b>\nTicker: {symbol} | {direction}\nKonto: {account_type}\nRESONO: <code>{resono_status}</code>"
+    async def report_step_1_signal(
+        self,
+        symbol: str,
+        direction: str,
+        resono_status: str,
+        account_type: str,
+        account_display: str = "",
+        exec_mode: str = "",
+    ):
+        prefix = self.build_daemon_prefix(account_type, account_display, exec_mode=exec_mode)
+        clean_display = str(account_display or "").strip()
+        konto_str = f"<code>{html.escape(clean_display)}</code>" if clean_display else html.escape(str(account_type))
+        msg = f"{prefix}🔍 <b>Stufe 1: Signal & Risiko-Check</b>\nTicker: {symbol} | {direction}\nKonto: {konto_str}\nRESONO: <code>{resono_status}</code>"
         await self.send_message(msg)
 
-    async def report_step_2_order(self, account_id: str, symbol: str, qty: float, entry: float, sl: float, tp: float):
-        prefix = self.build_daemon_prefix(account_id)
+    async def report_step_2_order(self, account_id: str, symbol: str, qty: float, entry: float, sl: float, tp: float, exec_mode: str = ""):
+        prefix = self.build_daemon_prefix(account_id, exec_mode=exec_mode)
         msg = f"{prefix}⚡ <b>Stufe 2: Order Platziert</b>\nKonto: {account_id}\nAsset: {symbol} | Qty: {qty}\nEntry: {entry} | SL: {sl} | TP: {tp}"
         await self.send_message(msg)
 
@@ -448,8 +478,10 @@ class TelegramReporter:
         current_price: float = 0.0,
         current_r: float | None = None,
         symbol_hint: str = "",
+        exec_mode: str = "",
+        unrealized_pnl: float | None = None,
     ):
-        prefix = self.build_daemon_prefix(account_id)
+        prefix = self.build_daemon_prefix(account_id, exec_mode=exec_mode)
         curr = str(currency_symbol or "€").strip() or "€"
         if float(current_risk_eur) <= 0.0:
             risk_str = f"0.00 {curr} (Risk-Free)"
@@ -484,8 +516,24 @@ class TelegramReporter:
                 except (ValueError, TypeError):
                     parsed_r = None
 
-            if parsed_r is not None:
+            parsed_pnl = None
+            if unrealized_pnl is not None and not isinstance(unrealized_pnl, bool):
+                try:
+                    cand_pnl = float(unrealized_pnl)
+                    if cand_pnl == cand_pnl and cand_pnl not in (float("inf"), float("-inf")):
+                        parsed_pnl = round(cand_pnl, 2)
+                        if parsed_pnl == 0.0:
+                            parsed_pnl = 0.0
+                except (ValueError, TypeError):
+                    parsed_pnl = None
+
+            pnl_part = f"{parsed_pnl:+.2f} {curr}" if parsed_pnl is not None else ""
+            if parsed_r is not None and parsed_pnl is not None:
+                kurs_line = f"\nKurs: <b>{px_str} ({parsed_r:+.2f} R | {pnl_part})</b>"
+            elif parsed_r is not None:
                 kurs_line = f"\nKurs: <b>{px_str} ({parsed_r:+.2f} R)</b>"
+            elif parsed_pnl is not None:
+                kurs_line = f"\nKurs: <b>{px_str} ({pnl_part})</b>"
             else:
                 kurs_line = f"\nKurs: <b>{px_str}</b>"
 
@@ -502,9 +550,10 @@ class TelegramReporter:
         runner_qty: float,
         new_sl: float,
         runner_risk_eur: float,
-        currency_symbol: str = "€"
+        currency_symbol: str = "€",
+        exec_mode: str = ""
     ):
-        prefix = self.build_daemon_prefix(account_id)
+        prefix = self.build_daemon_prefix(account_id, exec_mode=exec_mode)
         curr = str(currency_symbol or "€").strip() or "€"
         if float(runner_risk_eur) <= 0.0:
             risk_str = f"0.00 {curr} (Risk-Free)"
@@ -535,23 +584,23 @@ class TelegramReporter:
         )
         await self.send_message(msg)
 
-    async def report_step_flatten(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, position_scope: str = ""):
-        prefix = self.build_daemon_prefix(account_id)
+    async def report_step_flatten(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, position_scope: str = "", exec_mode: str = ""):
+        prefix = self.build_daemon_prefix(account_id, exec_mode=exec_mode)
         scope_clean = str(position_scope or "").strip()
         scope_line = f"\n• Position: <b>{html.escape(scope_clean)}</b>" if scope_clean else ""
         msg = f"{prefix}🛑 <b>HARD-FLATTEN VOLLZOGEN</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>{scope_line}\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>"
         await self.send_message(msg)
 
-    async def report_step_3_broker_exit(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, currency_symbol: str = "€", position_scope: str = ""):
-        prefix = self.build_daemon_prefix(account_id)
+    async def report_step_3_broker_exit(self, account_id: str, symbol: str, exit_price: float, exit_reason: str, pnl_str: str, currency_symbol: str = "€", position_scope: str = "", exec_mode: str = ""):
+        prefix = self.build_daemon_prefix(account_id, exec_mode=exec_mode)
         curr = str(currency_symbol or "€").strip() or "€"
         scope_clean = str(position_scope or "").strip()
         scope_line = f"\n• Position: <b>{html.escape(scope_clean)}</b>" if scope_clean else ""
         msg = f"{prefix}🎯 <b>Stufe 3: Broker-Sync (SL/TP Ausstieg)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>{scope_line}\n• Exit-Kurs: <b>{exit_price}</b>\n• Grund: <i>{exit_reason}</i>\n• Realisierter PnL: <b>{pnl_str}</b>\n• Restrisiko: <b>0.00 {curr} (Geschlossen)</b>"
         await self.send_message(msg)
 
-    async def report_signal_rejected(self, account_id: str, symbol: str, reason: str, detail: str = ""):
-        prefix = self.build_daemon_prefix(account_id)
+    async def report_signal_rejected(self, account_id: str, symbol: str, reason: str, detail: str = "", exec_mode: str = ""):
+        prefix = self.build_daemon_prefix(account_id, reason, detail, exec_mode=exec_mode)
         msg = f"{prefix}⚠️ <b>Signal abgewiesen (04_rejected)</b>\n• Konto: <code>{account_id}</code>\n• Asset: <code>{symbol}</code>\n• Grund: <b>{reason}</b>\n• Detail: <i>{detail}</i>"
         await self.send_message(msg)
 
@@ -3333,6 +3382,40 @@ class ExecutorDaemon:
             return eff_type.upper()
         return "N/A"
 
+    def _resolve_account_exec_mode(
+        self,
+        account_type: str,
+        account_id: str = "",
+        account_name: str = ""
+    ) -> str:
+        eff_type = str(account_type or "").strip().lower()
+        if not eff_type:
+            hint_blob = f"{account_name} {account_id}".lower()
+            if "darwinex" in hint_blob or (EXECUTOR_USER == "admin_darwinex" and "ftmo" not in hint_blob):
+                eff_type = "darwinex"
+            elif "ftmo" in hint_blob:
+                eff_type = "ftmo"
+            elif any(kw in hint_blob for kw in ("eod_futures", "eod futures", "eod-futures", "mffu", "tradeify")):
+                eff_type = "eod_futures"
+            elif "apex" in hint_blob:
+                eff_type = "apex"
+
+        cfg = {}
+        if eff_type == "darwinex":
+            cfg = self._load_darwinex_account_config()
+        elif eff_type == "ftmo":
+            _, cfg = self._load_lab_accounts_config()
+        elif eff_type in ("apex", "eod_futures"):
+            cfg, _ = self._load_lab_accounts_config()
+
+        if not isinstance(cfg, dict) or not cfg:
+            return ""
+
+        raw_mode = str(cfg.get("execution_mode", "") or "").strip().upper()
+        if eff_type == "eod_futures" and (not raw_mode or raw_mode == "LIVE_AUTO"):
+            return "SEMI_AUTO"
+        return raw_mode
+
     @staticmethod
     def _format_qty_clean(qty) -> str:
         val = _parse_float_safe(qty, fallback=0.0)
@@ -3566,7 +3649,6 @@ class ExecutorDaemon:
         account_type = str(signal_payload.get("account_type") or "").strip()
         account_id = str(signal_payload.get("account_id") or signal_payload.get("account") or "UNKNOWN").strip()
         account_name = str(signal_payload.get("account_name") or account_id).strip()
-        provider_tag = TelegramReporter.resolve_provider_tag(account_type, account_name, account_id)
         symbol = str(signal_payload.get("symbol") or signal_payload.get("instrument") or "UNKNOWN").strip()
         direction = str(signal_payload.get("direction", "LONG")).strip().upper()
         setup_type = str(signal_payload.get("setup_type", "SETUP_B")).strip()
@@ -3590,7 +3672,7 @@ class ExecutorDaemon:
         exp_str = f"{exp_dt_local.strftime('%H:%M:%S')} Lokal ({exp_dt_utc.strftime('%H:%M:%S')} UTC)"
 
         msg = (
-            f"🟡 <b>{provider_tag} [SEMI-AUTO FREIGABE ERFORDERLICH]</b>\n"
+            f"{TelegramReporter.build_daemon_prefix(account_type, account_name, account_id, exec_mode='SEMI_AUTO')}🔔 <b>Freigabe erforderlich</b>\n"
             f"• Konto: <b>{html.escape(account_name)}</b> (<code>{html.escape(account_id)}</code>)\n"
             f"• Asset: <code>{html.escape(symbol)}</code> | <b>{html.escape(direction)}</b> ({html.escape(setup_type)}, Score: {html.escape(str(score))}/100)\n"
             f"• Trigger-Kurs: <b>{entry}</b>{limit_part}\n"
@@ -3870,7 +3952,7 @@ class ExecutorDaemon:
                                     logging.error(f"Kill-Switch-Watcher [{EXECUTOR_USER}]: Fehler beim Schließen offener Journal-Trades: {j_err}")
 
                             report = (
-                                f"🚨 <b>[DARWINEX] NOTAUS VOLLZOGEN ({html.escape(str(EXECUTOR_USER))})</b>\n"
+                                f"🚨 <b>Dämon (Darwinex) · Notaus</b>\n"
                                 f"Sperrdatei: <code>{html.escape(str(KILL_SWITCH_PATH.name))}</code> AKTIV\n"
                                 f"MT5 Darwinex Flatten: {html.escape(mt5_res_str)}\n"
                                 f"Journal: {closed_count} offene Trades als CLOSED markiert.\n\n"
@@ -4130,6 +4212,11 @@ class ExecutorDaemon:
                             else symbol
                         )
                         sync_pos_scope = self._format_position_scope(trade, rows)
+                        sync_exec_mode = self._resolve_account_exec_mode(
+                            account_type=sync_acc_type,
+                            account_id="",
+                            account_name=account
+                        )
 
                         realized_pnl = f"{trade['pnl_eur']} {curr_sym}"
                         modified = True
@@ -4143,10 +4230,11 @@ class ExecutorDaemon:
                                 tg_exit_label,
                                 realized_pnl,
                                 currency_symbol=curr_sym,
-                                position_scope=sync_pos_scope
+                                position_scope=sync_pos_scope,
+                                exec_mode=sync_exec_mode
                             )
                         except TypeError as te:
-                            if "position_scope" not in str(te):
+                            if not any(k in str(te) for k in ("position_scope", "exec_mode")):
                                 raise
                             await self.reporter.report_step_3_broker_exit(
                                 display_sync_account,
@@ -4345,6 +4433,15 @@ class ExecutorDaemon:
             logging.warning("Signal ignoriert: Notaus aktiv (KILL_SWITCH).")
             return {"status": "DENIED", "resono_status": "KILL_SWITCH_ACTIVE", "reason": "Notaus aktiv (KILL_SWITCH)"}
 
+        step1_account_display = self._resolve_account_display_name(
+            account_type=account_type,
+            account_id=str(account_id or "")
+        )
+        step1_exec_mode = self._resolve_account_exec_mode(
+            account_type=account_type,
+            account_id=str(account_id or "")
+        )
+
         # 1. Gatekeeper: RESONO Prüfung
         c_price = current_price if current_price is not None else entry
         raw_pts = abs(entry - sl)
@@ -4476,7 +4573,7 @@ class ExecutorDaemon:
                 has_open_pos = True
             
             if has_open_pos:
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_OCCUPIED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_OCCUPIED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_OCCUPIED", "reason": "Konto belegt: Maximal 1 offener Trade auf Apex erlaubt"}
                 
         elif account_type == "eod_futures":
@@ -4497,11 +4594,11 @@ class ExecutorDaemon:
             has_open_pos = (open_positions_count >= 2)
 
             if duplicate_symbol_open:
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_DUPLICATE_SYMBOL", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_DUPLICATE_SYMBOL", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_DUPLICATE_SYMBOL", "reason": f"Bereits offene Position in {clean_target_sym} vorhanden"}
 
             if open_positions_count >= 2:
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_OCCUPIED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_OCCUPIED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_OCCUPIED", "reason": "Konto belegt: Maximal 2 offene Futures-Positionen gleichzeitig erlaubt"}
                 
         elif account_type == "ftmo":
@@ -4515,7 +4612,7 @@ class ExecutorDaemon:
                         break
                         
             if duplicate_symbol_open:
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_DUPLICATE_SYMBOL", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_DUPLICATE_SYMBOL", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_DUPLICATE_SYMBOL", "reason": f"Bereits offene Position in {clean_target_sym} vorhanden"}
             
             # Für FTMO geben wir an RESONO explizit has_open_position=False weiter,
@@ -4571,11 +4668,11 @@ class ExecutorDaemon:
             has_open_pos = (open_positions_count >= max_dwx_open)
 
             if duplicate_symbol_open:
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_DUPLICATE_SYMBOL", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_DUPLICATE_SYMBOL", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_DUPLICATE_SYMBOL", "reason": f"Bereits offene Position in {clean_darwinex_sym} vorhanden"}
 
             if open_positions_count >= max_dwx_open:
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_OCCUPIED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_OCCUPIED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_OCCUPIED", "reason": f"Konto belegt: Maximal {max_dwx_open} offene Darwinex-Positionen gleichzeitig erlaubt"}
 
         # --- ZENTRALER LIVE-PUFFER SYNC ---
@@ -4613,7 +4710,7 @@ class ExecutorDaemon:
             if c_price <= 0.0 or sl <= 0.0:
                 breach_reason = f"Ungültiger Kurs oder Stop-Loss vor RESONO (Kurs={c_price}, SL={sl})"
                 logging.warning(f"{account_type.upper()} Pre-RESONO Veto [{symbol}]: {breach_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
 
             sl_breached_long = (
@@ -4630,7 +4727,7 @@ class ExecutorDaemon:
                     f"Guard={stop_guard_px:.5f}, SL={sl:.5f}, Dir={dir_upper})"
                 )
                 logging.warning(f"{account_type.upper()} Pre-RESONO Veto [{symbol}]: {breach_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
 
             raw_pts = abs(c_price - sl)
@@ -4641,7 +4738,7 @@ class ExecutorDaemon:
                     f"(Aktuell={actual_pips:.2f} Pips, Kurs={c_price:.5f}, SL={sl:.5f})"
                 )
                 logging.warning(f"{account_type.upper()} Pre-RESONO Veto [{symbol}]: {min_sl_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_MIN_SL_DISTANCE", "reason": min_sl_reason}
 
             stop_distance = raw_pts
@@ -4827,13 +4924,13 @@ class ExecutorDaemon:
             if c_price <= 0.0 or sl <= 0.0:
                 breach_reason = f"Ungültiger Kurs oder Stop-Loss vor RESONO (Kurs={c_price}, SL={sl})"
                 logging.warning(f"FTMO Pre-RESONO Veto [{symbol}]: {breach_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
 
             if (dir_upper == "LONG" and c_price <= sl) or (dir_upper == "SHORT" and c_price >= sl):
                 breach_reason = f"Stop-Loss bereits durchbrochen (Kurs={c_price:.5f}, SL={sl:.5f}, Dir={dir_upper})"
                 logging.warning(f"FTMO Pre-RESONO Veto [{symbol}]: {breach_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
 
             raw_pts = abs(c_price - sl)
@@ -4847,7 +4944,7 @@ class ExecutorDaemon:
                     f"(Aktuell={actual_pips:.2f} Pips, Kurs={c_price:.5f}, SL={sl:.5f})"
                 )
                 logging.warning(f"FTMO Pre-RESONO Veto [{symbol}]: {min_sl_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_MIN_SL_DISTANCE", "reason": min_sl_reason}
 
             stop_distance = get_effective_forex_risk_pts(symbol, raw_pts, c_price, 1.0)
@@ -4943,13 +5040,13 @@ class ExecutorDaemon:
             if c_price <= 0.0 or sl <= 0.0:
                 breach_reason = f"Ungültiger Kurs oder Stop-Loss vor RESONO (Kurs={c_price}, SL={sl})"
                 logging.warning(f"Darwinex Pre-RESONO Veto [{symbol}]: {breach_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
 
             if (dir_upper == "LONG" and c_price <= sl) or (dir_upper == "SHORT" and c_price >= sl):
                 breach_reason = f"Stop-Loss bereits durchbrochen (Kurs={c_price:.5f}, SL={sl:.5f}, Dir={dir_upper})"
                 logging.warning(f"Darwinex Pre-RESONO Veto [{symbol}]: {breach_reason}")
-                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type)
+                await self.reporter.report_step_1_signal(symbol, direction, "VETO_SL_BREACHED", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                 return {"status": "DENIED", "resono_status": "VETO_SL_BREACHED", "reason": breach_reason}
 
             raw_pts = abs(c_price - sl)
@@ -4972,7 +5069,7 @@ class ExecutorDaemon:
                         f"(Aktuell={actual_pips:.2f} Pips, Kurs={c_price:.5f}, SL={sl:.5f})"
                     )
                     logging.warning(f"Darwinex Pre-RESONO Veto [{symbol}]: {min_sl_reason}")
-                    await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type)
+                    await self.reporter.report_step_1_signal(symbol, direction, "VETO_MIN_SL_DISTANCE", account_type, account_display=step1_account_display, exec_mode=step1_exec_mode)
                     return {"status": "DENIED", "resono_status": "VETO_MIN_SL_DISTANCE", "reason": min_sl_reason}
 
             dwx_fallback_pv = {"XAUUSD": 100.0, "XTIUSD": 100.0, "NDX": 1.0}
@@ -5052,7 +5149,14 @@ class ExecutorDaemon:
 
         # Status für Telegram anpassen
         display_status = f"{resono_status} ({allocated_qty} Einheiten)" if is_allowed else resono_status
-        await self.reporter.report_step_1_signal(symbol, direction, display_status, account_type)
+        await self.reporter.report_step_1_signal(
+            symbol,
+            direction,
+            display_status,
+            account_type,
+            account_display=step1_account_display,
+            exec_mode=step1_exec_mode,
+        )
 
         if not is_allowed:
             logging.warning(f"Ausführung durch RESONO blockiert: {resono_status} | Grund: {reason}")
@@ -5125,7 +5229,15 @@ class ExecutorDaemon:
                     if account_type == "darwinex"
                     else symbol
                 )
-                await self.reporter.report_step_2_order(display_order_account, display_order_symbol, exec_qty, exec_entry, exec_sl, exec_tp)
+                await self.reporter.report_step_2_order(
+                    display_order_account,
+                    display_order_symbol,
+                    exec_qty,
+                    exec_entry,
+                    exec_sl,
+                    exec_tp,
+                    exec_mode=step1_exec_mode,
+                )
             elif status == "MARKET_CLOSED":
                 logging.info(f"[{account_type.upper()}] MARKET CLOSED erkannt. Die Order-Struktur für {symbol} ist valide. Pipeline erfolgreich getestet.")
             elif status == "VOLUME_TOO_SMALL":
@@ -5216,7 +5328,18 @@ class ExecutorDaemon:
                                 account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
                                 account_name=str(signal_payload.get("account_name") or "")
                             )
-                            await self.reporter.report_signal_rejected(ttl_display_acc, signal_payload.get("symbol", "UNKNOWN"), "EXPIRED_TTL", f"Alter: {age:.1f}s")
+                            ttl_exec_mode = self._resolve_account_exec_mode(
+                                account_type=str(signal_payload.get("account_type", "")),
+                                account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
+                                account_name=str(signal_payload.get("account_name") or "")
+                            )
+                            await self.reporter.report_signal_rejected(
+                                ttl_display_acc,
+                                signal_payload.get("symbol", "UNKNOWN"),
+                                "EXPIRED_TTL",
+                                f"Alter: {age:.1f}s",
+                                exec_mode=ttl_exec_mode,
+                            )
                             continue
 
                     if action == "PARTIAL_CLOSE":
@@ -5609,22 +5732,43 @@ class ExecutorDaemon:
                             account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
                             account_name=str(matched_row.get("account_name") or target_account or "")
                         )
+                        so_exec_mode = self._resolve_account_exec_mode(
+                            account_type=target_account_type,
+                            account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
+                            account_name=str(matched_row.get("account_name") or target_account or "")
+                        )
                         display_so_symbol = (
                             (_normalize_darwinex_symbol(target_symbol or str(matched_row.get("symbol", ""))) or clean_target_sym or str(matched_row.get("symbol", "")))
                             if target_account_type == "darwinex"
                             else (clean_target_sym or str(matched_row.get("symbol", "")))
                         )
-                        await self.reporter.report_step_2c_scale_out(
-                            account_id=display_so_account,
-                            symbol=display_so_symbol,
-                            sold_qty=confirmed_sold_qty,
-                            exit_price=real_exit_price,
-                            pnl_str=so_pnl_str,
-                            runner_qty=raw_runner_qty,
-                            new_sl=executed_new_sl,
-                            runner_risk_eur=runner_risk_val,
-                            currency_symbol=so_curr_sym
-                        )
+                        try:
+                            await self.reporter.report_step_2c_scale_out(
+                                account_id=display_so_account,
+                                symbol=display_so_symbol,
+                                sold_qty=confirmed_sold_qty,
+                                exit_price=real_exit_price,
+                                pnl_str=so_pnl_str,
+                                runner_qty=raw_runner_qty,
+                                new_sl=executed_new_sl,
+                                runner_risk_eur=runner_risk_val,
+                                currency_symbol=so_curr_sym,
+                                exec_mode=so_exec_mode
+                            )
+                        except TypeError as te:
+                            if "exec_mode" not in str(te):
+                                raise
+                            await self.reporter.report_step_2c_scale_out(
+                                account_id=display_so_account,
+                                symbol=display_so_symbol,
+                                sold_qty=confirmed_sold_qty,
+                                exit_price=real_exit_price,
+                                pnl_str=so_pnl_str,
+                                runner_qty=raw_runner_qty,
+                                new_sl=executed_new_sl,
+                                runner_risk_eur=runner_risk_val,
+                                currency_symbol=so_curr_sym
+                            )
 
                         signal_payload["status"] = "SCALE_OUT_EXECUTED"
                         if double_fault:
@@ -5822,6 +5966,11 @@ class ExecutorDaemon:
                                 account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
                                 account_name=str(matched_row.get("account_name") or target_account or "")
                             )
+                            mod_exec_mode = self._resolve_account_exec_mode(
+                                account_type=target_account_type,
+                                account_id=str(signal_payload.get("account_id") or signal_payload.get("account") or ""),
+                                account_name=str(matched_row.get("account_name") or target_account or "")
+                            )
                             mod_pos_scope = self._format_position_scope(matched_row, rows)
 
                             display_mod_symbol = (
@@ -5840,6 +5989,7 @@ class ExecutorDaemon:
                                 except (ValueError, TypeError):
                                     mod_current_r = None
 
+                            resolved_mod_sym = ""
                             if mod_current_price <= 0.0:
                                 if target_account_type in ("ftmo", "darwinex") and self.ftmo.connected and MT5_AVAILABLE:
                                     try:
@@ -5874,6 +6024,52 @@ class ExecutorDaemon:
                                     except Exception as mod_quote_err:
                                         logging.warning(f"MODIFY_STOP Live-Kurs Abruf (NT8) für {target_symbol} fehlgeschlagen: {mod_quote_err}")
 
+                            mod_unrealized_pnl: float | None = None
+                            if target_account_type in ("ftmo", "darwinex") and self.ftmo.connected and MT5_AVAILABLE and hasattr(mt5, "positions_get"):
+                                try:
+                                    async with self.ftmo._mt5_lock:
+                                        if not resolved_mod_sym:
+                                            resolved_mod_sym = await self.ftmo._resolve_broker_symbol(target_symbol or matched_row.get("symbol", ""))
+                                        mod_positions = await asyncio.to_thread(mt5.positions_get, symbol=resolved_mod_sym)
+                                        if not mod_positions:
+                                            mod_positions = await asyncio.to_thread(mt5.positions_get)
+                                    if mod_positions:
+                                        matched_pos = None
+                                        if trade_id:
+                                            for pos in mod_positions:
+                                                pos_tkt = str(getattr(pos, "ticket", "") or "").strip()
+                                                pos_ident = str(getattr(pos, "identifier", "") or "").strip()
+                                                if pos_tkt == trade_id or pos_ident == trade_id:
+                                                    matched_pos = pos
+                                                    break
+                                        if matched_pos is None and resolved_mod_sym:
+                                            norm_mod_sym = _normalize_darwinex_symbol(resolved_mod_sym) or resolved_mod_sym.upper()
+                                            for pos in mod_positions:
+                                                pos_sym_raw = str(getattr(pos, "symbol", "") or "").strip()
+                                                if pos_sym_raw == resolved_mod_sym or (norm_mod_sym and _normalize_darwinex_symbol(pos_sym_raw) == norm_mod_sym):
+                                                    matched_pos = pos
+                                                    break
+                                        if matched_pos is not None:
+                                            raw_pos_profit = getattr(matched_pos, "profit", None)
+                                            if raw_pos_profit is not None and not isinstance(raw_pos_profit, bool):
+                                                pos_profit = float(raw_pos_profit)
+                                                pos_swap = float(getattr(matched_pos, "swap", 0.0) or 0.0)
+                                                pos_comm = float(getattr(matched_pos, "commission", 0.0) or 0.0)
+                                                eff_comm = (
+                                                    -_parse_float_safe(matched_row.get("est_fees_eur"), fallback=0.0)
+                                                    if pos_comm == 0.0
+                                                    else pos_comm
+                                                )
+                                                mod_unrealized_pnl = round(pos_profit + pos_swap + eff_comm, 2)
+                                                if mod_unrealized_pnl == 0.0:
+                                                    mod_unrealized_pnl = 0.0
+                                            if mod_current_price <= 0.0:
+                                                pos_px_curr = float(getattr(matched_pos, "price_current", 0.0) or 0.0)
+                                                if pos_px_curr > 0.0:
+                                                    mod_current_price = pos_px_curr
+                                except Exception as mod_pnl_err:
+                                    logging.warning(f"MODIFY_STOP Netto-Buchgewinn Abruf (MT5) für {target_symbol} fehlgeschlagen: {mod_pnl_err}")
+
                             if mod_current_r is None and mod_current_price > 0.0 and entry_price > 0.0:
                                 init_sl_for_r = _parse_float_safe(matched_row.get("sl_price"), fallback=0.0)
                                 if init_sl_for_r > 0.0:
@@ -5883,6 +6079,23 @@ class ExecutorDaemon:
                                             mod_current_r = round((mod_current_price - entry_price) / risk_unit_for_r, 2)
                                         elif direction == "SHORT":
                                             mod_current_r = round((entry_price - mod_current_price) / risk_unit_for_r, 2)
+
+                            if mod_unrealized_pnl is None and mod_current_price > 0.0 and entry_price > 0.0 and pos_size > 0.0:
+                                raw_pnl_diff = abs(mod_current_price - entry_price)
+                                if "=X" in target_symbol and target_account_type != "darwinex":
+                                    eff_pnl_diff = get_effective_forex_risk_pts(clean_target_sym, raw_pnl_diff, mod_current_price, fx)
+                                else:
+                                    eff_pnl_diff = raw_pnl_diff
+                                gross_pnl_val = eff_pnl_diff * pos_size * pt_val * fx
+                                is_pnl_profit = (
+                                    (direction == "LONG" and mod_current_price > entry_price)
+                                    or (direction == "SHORT" and mod_current_price < entry_price)
+                                )
+                                signed_gross_pnl = gross_pnl_val if is_pnl_profit else -gross_pnl_val
+                                tranche_fees = _parse_float_safe(matched_row.get("est_fees_eur"), fallback=0.0)
+                                mod_unrealized_pnl = round(signed_gross_pnl - tranche_fees, 2)
+                                if mod_unrealized_pnl == 0.0:
+                                    mod_unrealized_pnl = 0.0
 
                             try:
                                 await self.reporter.report_step_2b_trailing(
@@ -5895,10 +6108,12 @@ class ExecutorDaemon:
                                     position_scope=mod_pos_scope,
                                     current_price=mod_current_price,
                                     current_r=mod_current_r,
-                                    symbol_hint=target_symbol or display_mod_symbol
+                                    symbol_hint=target_symbol or display_mod_symbol,
+                                    exec_mode=mod_exec_mode,
+                                    unrealized_pnl=mod_unrealized_pnl
                                 )
                             except TypeError as te:
-                                if not any(k in str(te) for k in ("current_price", "current_r", "symbol_hint")):
+                                if not any(k in str(te) for k in ("current_price", "current_r", "symbol_hint", "exec_mode", "unrealized_pnl")):
                                     raise
                                 await self.reporter.report_step_2b_trailing(
                                     account_id=display_mod_account,
@@ -5949,7 +6164,17 @@ class ExecutorDaemon:
                                 account_id=str(target_account or ""),
                                 account_name=str(signal_payload.get("account_name") or "")
                             )
-                            await self.reporter.report_signal_rejected(rej_flat_acc, target_symbol, signal_payload["rejection_reason"])
+                            rej_flat_exec_mode = self._resolve_account_exec_mode(
+                                account_type=target_account_type,
+                                account_id=str(target_account or ""),
+                                account_name=str(signal_payload.get("account_name") or "")
+                            )
+                            await self.reporter.report_signal_rejected(
+                                rej_flat_acc,
+                                target_symbol,
+                                signal_payload["rejection_reason"],
+                                exec_mode=rej_flat_exec_mode,
+                            )
                             continue
 
                         flat_res = await adapter.flatten_position(target_account, target_symbol, order_id=req_trade_id)
@@ -6063,6 +6288,11 @@ class ExecutorDaemon:
                                 account_id=str(target_account or ""),
                                 account_name=matched_flat_account_name
                             )
+                            flat_exec_mode = self._resolve_account_exec_mode(
+                                account_type=target_account_type,
+                                account_id=str(target_account or ""),
+                                account_name=matched_flat_account_name
+                            )
                             display_flat_symbol = (
                                 (_normalize_darwinex_symbol(target_symbol) or target_symbol)
                                 if target_account_type == "darwinex"
@@ -6075,10 +6305,11 @@ class ExecutorDaemon:
                                     exec_price,
                                     exit_reason,
                                     realized_pnl,
-                                    position_scope=flatten_pos_scope
+                                    position_scope=flatten_pos_scope,
+                                    exec_mode=flat_exec_mode
                                 )
                             except TypeError as te:
-                                if "position_scope" not in str(te):
+                                if not any(k in str(te) for k in ("position_scope", "exec_mode")):
                                     raise
                                 await self.reporter.report_step_flatten(
                                     display_flat_account,
@@ -6099,7 +6330,17 @@ class ExecutorDaemon:
                                 account_id=str(target_account or ""),
                                 account_name=str(signal_payload.get("account_name") or "")
                             )
-                            await self.reporter.report_signal_rejected(rej_flat_acc, target_symbol, signal_payload["rejection_reason"])
+                            rej_flat_exec_mode = self._resolve_account_exec_mode(
+                                account_type=target_account_type,
+                                account_id=str(target_account or ""),
+                                account_name=str(signal_payload.get("account_name") or "")
+                            )
+                            await self.reporter.report_signal_rejected(
+                                rej_flat_acc,
+                                target_symbol,
+                                signal_payload["rejection_reason"],
+                                exec_mode=rej_flat_exec_mode,
+                            )
                         continue
 
                     else:
@@ -6222,11 +6463,16 @@ class ExecutorDaemon:
                             account_id=str(safe_account or ""),
                             account_name=str(signal_payload.get("account_name") or "")
                         )
+                        entry_exec_mode = self._resolve_account_exec_mode(
+                            account_type=raw_acc_type,
+                            account_id=str(safe_account or ""),
+                            account_name=str(signal_payload.get("account_name") or "")
+                        )
 
                         if result and result.get("status") == "DENIED":
                             signal_payload["rejection_reason"] = result.get("reason", "RESONO_DENIED")
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
-                            await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "RESONO_DENIED", signal_payload["rejection_reason"])
+                            await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "RESONO_DENIED", signal_payload["rejection_reason"], exec_mode=entry_exec_mode)
                         elif result and result.get("status") == "APPROVED":
                             broker_res = result.get("broker_res", {})
                             b_status = broker_res.get("status")
@@ -6256,16 +6502,16 @@ class ExecutorDaemon:
                             elif b_status == "MARKET_CLOSED":
                                 signal_payload["rejection_reason"] = "MARKET_CLOSED"
                                 self._archive_signal(signal_payload, processing_path, self.dir_rejected)
-                                await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "MARKET_CLOSED")
+                                await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "MARKET_CLOSED", exec_mode=entry_exec_mode)
                             elif b_status == "VOLUME_TOO_SMALL":
                                 signal_payload["rejection_reason"] = "VOLUME_TOO_SMALL"
                                 signal_payload["rejection_detail"] = broker_res.get("reason", "")
                                 self._archive_signal(signal_payload, processing_path, self.dir_rejected)
-                                await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "VOLUME_TOO_SMALL", signal_payload["rejection_detail"])
+                                await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "VOLUME_TOO_SMALL", signal_payload["rejection_detail"], exec_mode=entry_exec_mode)
                             else:
                                 signal_payload["rejection_reason"] = broker_res.get("reason", "BROKER_REJECTED")
                                 self._archive_signal(signal_payload, processing_path, self.dir_rejected)
-                                await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "BROKER_REJECTED", signal_payload["rejection_reason"])
+                                await self.reporter.report_signal_rejected(entry_display_acc, safe_symbol, "BROKER_REJECTED", signal_payload["rejection_reason"], exec_mode=entry_exec_mode)
                         else:
                             signal_payload["rejection_reason"] = "UNKNOWN_ERROR"
                             self._archive_signal(signal_payload, processing_path, self.dir_rejected)
@@ -7198,7 +7444,7 @@ class ExecutorDaemon:
             reason = str(result.get("reason", "RESONO_DENIED"))
             signal_payload["rejection_reason"] = reason
             self._archive_signal(signal_payload, approval_path, self.dir_rejected)
-            await self.reporter.report_signal_rejected(semi_display_acc, sym, "RESONO_DENIED", reason)
+            await self.reporter.report_signal_rejected(semi_display_acc, sym, "RESONO_DENIED", reason, exec_mode="SEMI_AUTO")
             await self.ops_reporter.edit_message_after_action(
                 chat_id,
                 message_id,
@@ -7242,7 +7488,7 @@ class ExecutorDaemon:
             elif b_status == "MARKET_CLOSED":
                 signal_payload["rejection_reason"] = "MARKET_CLOSED"
                 self._archive_signal(signal_payload, approval_path, self.dir_rejected)
-                await self.reporter.report_signal_rejected(semi_display_acc, sym, "MARKET_CLOSED")
+                await self.reporter.report_signal_rejected(semi_display_acc, sym, "MARKET_CLOSED", exec_mode="SEMI_AUTO")
                 await self.ops_reporter.edit_message_after_action(
                     chat_id,
                     message_id,
@@ -7252,7 +7498,7 @@ class ExecutorDaemon:
                 signal_payload["rejection_reason"] = "VOLUME_TOO_SMALL"
                 signal_payload["rejection_detail"] = broker_res.get("reason", "")
                 self._archive_signal(signal_payload, approval_path, self.dir_rejected)
-                await self.reporter.report_signal_rejected(semi_display_acc, sym, "VOLUME_TOO_SMALL", signal_payload["rejection_detail"])
+                await self.reporter.report_signal_rejected(semi_display_acc, sym, "VOLUME_TOO_SMALL", signal_payload["rejection_detail"], exec_mode="SEMI_AUTO")
                 await self.ops_reporter.edit_message_after_action(
                     chat_id,
                     message_id,
@@ -7262,7 +7508,7 @@ class ExecutorDaemon:
                 rej_reason = broker_res.get("reason", "BROKER_REJECTED")
                 signal_payload["rejection_reason"] = rej_reason
                 self._archive_signal(signal_payload, approval_path, self.dir_rejected)
-                await self.reporter.report_signal_rejected(semi_display_acc, sym, "BROKER_REJECTED", str(rej_reason))
+                await self.reporter.report_signal_rejected(semi_display_acc, sym, "BROKER_REJECTED", str(rej_reason), exec_mode="SEMI_AUTO")
                 await self.ops_reporter.edit_message_after_action(
                     chat_id,
                     message_id,
@@ -8290,7 +8536,7 @@ class ExecutorDaemon:
                     self._trigger_journal_telemetry_push()
                     
         report = (
-            f"🚨 <b>[INVARIX] SYSTEM-NOTAUS VOLLZOGEN</b>\n"
+            f"🚨 <b>Dämon (INVARIX) · Notaus</b>\n"
             f"Sperrdatei: <code>{html.escape(str(KILL_SWITCH_PATH.name))}</code> AKTIV\n"
             f"NT8 Flatten: {html.escape(str(nt8_res))}\n"
             f"MT5 Flatten: {html.escape(str(mt5_res))}\n"
@@ -10872,51 +11118,56 @@ async def run_test_battery():
         await daemon.reporter.report_step_4_alert("Systemweiter Notfall-Alarm ohne Kontobezug")
         await daemon.reporter.report_signal_rejected("UNBEKANNTES_KONTO", "TESTSYM", "EXPIRED_TTL", "Alter: 200s")
 
-        t21_expected_tags = [
-            "[FTMO]",
-            "[FTMO]",
-            "[FTMO]",
-            "[FTMO]",
-            "[DARWINEX]",
-            "[DARWINEX]",
-            "[DARWINEX]",
-            "[DARWINEX]",
-            "[MFFU EOD]",
-            "[MFFU EOD]",
-            "[APEX]",
-            "[INVARIX]",
-            "[INVARIX]",
+        t21_expected_providers = [
+            "FTMO",
+            "FTMO",
+            "FTMO",
+            "FTMO",
+            "Darwinex",
+            "Darwinex",
+            "Darwinex",
+            "Darwinex",
+            "MFFU EOD",
+            "MFFU EOD",
+            "Apex",
+            "INVARIX",
+            "INVARIX",
         ]
-        assert len(t21_rep_msgs) == len(t21_expected_tags), (
-            f"Test 21a: Erwartet {len(t21_expected_tags)} Reporter-Nachrichten, erhalten: {len(t21_rep_msgs)}"
+        assert len(t21_rep_msgs) == len(t21_expected_providers), (
+            f"Test 21a: Erwartet {len(t21_expected_providers)} Reporter-Nachrichten, erhalten: {len(t21_rep_msgs)}"
         )
-        for idx_21, (msg_21, exp_tag) in enumerate(zip(t21_rep_msgs, t21_expected_tags), start=1):
+        for idx_21, (msg_21, exp_provider) in enumerate(zip(t21_rep_msgs, t21_expected_providers), start=1):
             first_line = msg_21.splitlines()[0] if msg_21 else ""
-            expected_prefix = f"⚙️ <b>{exp_tag} [INVARIX EXECUTION DAEMON |"
-            assert first_line.startswith(expected_prefix), (
-                f"Test 21a (#{idx_21}): Erwartet Kopfzeile '{expected_prefix}...', erhalten: '{first_line}'"
+            expected_header = f"⚙️ <b>Dämon ({exp_provider})</b>"
+            assert first_line == expected_header, (
+                f"Test 21a (#{idx_21}): Erwartet Kopfzeile '{expected_header}', erhalten: '{first_line}'"
             )
 
         t21_kb_msgs.clear()
         t21_exp_ts = datetime.now(timezone.utc).timestamp() + 900.0
         t21_semi_cases = [
-            ({"account_type": "eod_futures", "account_name": "MFFU 100k EOD", "account_id": "DEMO10121489", "symbol": "M6E", "direction": "LONG", "entry": 1.1000, "sl_price": 1.0920, "tp_price": 1.1160}, "[MFFU EOD]"),
-            ({"account_type": "darwinex", "account_name": "Darwinex Zero 25k", "account_id": "3000114827", "symbol": "XAUUSD", "direction": "LONG", "entry": 2650.0, "sl_price": 2640.0, "tp_price": 2680.0}, "[DARWINEX]"),
-            ({"account_type": "ftmo", "account_name": "FTMO 80k Auto", "account_id": "1515387754", "symbol": "EURUSD=X", "direction": "LONG", "entry": 1.1000, "sl_price": 1.0950, "tp_price": 1.1150}, "[FTMO]"),
-            ({"account_type": "apex", "account_name": "APEX 50k", "account_id": "APEX_50K_01", "symbol": "MNQ", "direction": "LONG", "entry": 21000.0, "sl_price": 20950.0, "tp_price": 21100.0}, "[APEX]"),
-            ({"account_type": "custom", "account_name": "Custom Desk", "account_id": "ACC_99", "symbol": "TEST", "direction": "LONG", "entry": 100.0, "sl_price": 95.0, "tp_price": 110.0}, "[INVARIX]"),
+            ({"account_type": "eod_futures", "account_name": "MFFU 100k EOD", "account_id": "DEMO10121489", "symbol": "M6E", "direction": "LONG", "entry": 1.1000, "sl_price": 1.0920, "tp_price": 1.1160}, "MFFU EOD"),
+            ({"account_type": "darwinex", "account_name": "Darwinex Zero 25k", "account_id": "3000114827", "symbol": "XAUUSD", "direction": "LONG", "entry": 2650.0, "sl_price": 2640.0, "tp_price": 2680.0}, "Darwinex"),
+            ({"account_type": "ftmo", "account_name": "FTMO 80k Auto", "account_id": "1515387754", "symbol": "EURUSD=X", "direction": "LONG", "entry": 1.1000, "sl_price": 1.0950, "tp_price": 1.1150}, "FTMO"),
+            ({"account_type": "apex", "account_name": "APEX 50k", "account_id": "APEX_50K_01", "symbol": "MNQ", "direction": "LONG", "entry": 21000.0, "sl_price": 20950.0, "tp_price": 21100.0}, "Apex"),
+            ({"account_type": "custom", "account_name": "Custom Desk", "account_id": "ACC_99", "symbol": "TEST", "direction": "LONG", "entry": 100.0, "sl_price": 95.0, "tp_price": 110.0}, "INVARIX"),
         ]
-        for semi_pl, exp_semi_tag in t21_semi_cases:
+        for semi_pl, exp_semi_provider in t21_semi_cases:
             await daemon._send_semi_auto_approval_prompt(semi_pl, f"t21_{uuid.uuid4().hex[:6]}", t21_exp_ts)
 
         assert len(t21_kb_msgs) == len(t21_semi_cases), (
             f"Test 21a (Semi-Auto): Erwartet {len(t21_semi_cases)} Keyboard-Nachrichten, erhalten: {len(t21_kb_msgs)}"
         )
-        for idx_semi, ((kb_msg, _), (_, exp_semi_tag)) in enumerate(zip(t21_kb_msgs, t21_semi_cases), start=1):
-            kb_first_line = kb_msg.splitlines()[0] if kb_msg else ""
-            expected_kb_line = f"🟡 <b>{exp_semi_tag} [SEMI-AUTO FREIGABE ERFORDERLICH]</b>"
+        for idx_semi, ((kb_msg, _), (_, exp_semi_provider)) in enumerate(zip(t21_kb_msgs, t21_semi_cases), start=1):
+            kb_lines = kb_msg.splitlines() if kb_msg else []
+            kb_first_line = kb_lines[0] if len(kb_lines) >= 1 else ""
+            kb_second_line = kb_lines[1] if len(kb_lines) >= 2 else ""
+            expected_kb_line = f"🟡 <b>Dämon ({exp_semi_provider}) · Semi-Auto</b>"
             assert kb_first_line == expected_kb_line, (
                 f"Test 21a (Semi-Auto #{idx_semi}): Erwartet '{expected_kb_line}', erhalten: '{kb_first_line}'"
+            )
+            assert kb_second_line == "🔔 <b>Freigabe erforderlich</b>", (
+                f"Test 21a (Semi-Auto #{idx_semi}): Erwartet Zeile 2 '🔔 <b>Freigabe erforderlich</b>', erhalten: '{kb_second_line}'"
             )
 
         # Teil 21b: /fleet mit Darwinex-Runner (Gleis 2), Live-Kurs/R-Multiple & EUR-Aufschlüsselung
@@ -11798,9 +12049,9 @@ async def run_test_battery():
         assert t23_mod_exec.exists(), "Test 23b: MODIFY_STOP wurde nicht nach 03_executed verschoben!"
         assert len(t23_sent_msgs) == 1, f"Test 23b: Erwartet 1 Telegram-Meldung, erhalten: {len(t23_sent_msgs)}"
         t23_mod_msg = t23_sent_msgs[0]
-        assert "160.953 (+1.88 R)" in t23_mod_msg, f"Test 23b: Live-Kurs/R-Multiple fehlt in Stufe-2b-Meldung:\n{t23_mod_msg}"
+        assert "160.953 (+1.88 R | +394.80 €)" in t23_mod_msg, f"Test 23b: Live-Kurs/R-Multiple/Netto-Buchgewinn fehlt in Stufe-2b-Meldung:\n{t23_mod_msg}"
         assert "Runner (Restposition nach Scale-Out, 0.7)" in t23_mod_msg, f"Test 23b: Runner-Erkennung via OrigID fehlt:\n{t23_mod_msg}"
-        assert t23_mod_msg.splitlines()[0].startswith("⚙️ <b>[DARWINEX] "), f"Test 23b: [DARWINEX]-Kopfzeile fehlt:\n{t23_mod_msg}"
+        assert t23_mod_msg.splitlines()[0] == "⚙️ <b>Dämon (Darwinex) · Vollauto</b>", f"Test 23b: Darwinex-Vollauto-Kopfzeile fehlt:\n{t23_mod_msg}"
 
         # Teil 23c: TelegramReporter.resolve_provider_tag Prozess-Fallback bei EXECUTOR_USER == "admin_darwinex"
         t23_mod_globals["EXECUTOR_USER"] = "admin_darwinex"

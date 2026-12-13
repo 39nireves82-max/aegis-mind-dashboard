@@ -5,6 +5,7 @@ import logging
 import threading
 import uuid
 import hmac
+import re
 import signal
 import argparse
 import tempfile
@@ -37,6 +38,44 @@ def load_environment():
                         v = v.strip().strip("'\"")
                         if k not in os.environ:
                             os.environ[k] = v
+
+def _get_configured_token_map() -> dict[str, str]:
+    token_map: dict[str, str] = {}
+
+    default_token = os.environ.get("TELEMETRY_SECRET_TOKEN", "").strip()
+    if len(default_token) >= 32:
+        default_user = os.environ.get("TELEMETRY_TARGET_USER", "admin").strip().lower() or "admin"
+        if re.match(r"^[a-z0-9_]{3,20}$", default_user):
+            token_map[default_user] = default_token
+
+    prefix = "TELEMETRY_SECRET_TOKEN_"
+    for key, raw_val in sorted(os.environ.items()):
+        if not key.startswith(prefix):
+            continue
+        cand_user = key[len(prefix):].lower()
+        if "\n" in cand_user or not re.match(r"^[a-z0-9_]{3,20}$", cand_user):
+            continue
+        token_val = str(raw_val).strip()
+        if len(token_val) >= 32 and cand_user not in token_map:
+            token_map[cand_user] = token_val
+
+    return token_map
+
+def _has_valid_tokens() -> bool:
+    return bool(_get_configured_token_map())
+
+def _resolve_user_for_token(token: str) -> str | None:
+    if not isinstance(token, str):
+        return None
+    clean_token = token.strip()
+    if len(clean_token) < 32:
+        return None
+
+    matched_user: str | None = None
+    for username, secret_val in _get_configured_token_map().items():
+        if hmac.compare_digest(clean_token, secret_val) and matched_user is None:
+            matched_user = username
+    return matched_user
 
 class TelemetryHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
@@ -72,7 +111,7 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": "Not Found"})
 
         # Stufe 1: Server-Token bereit
-        if not TOKEN_VALID:
+        if not TOKEN_VALID and not _has_valid_tokens():
             return self.send_json(503, {"error": "Service Unavailable - Server Token missing or invalid"})
 
         # Stufe 2: Bearer-Auth
@@ -81,8 +120,8 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
             return self.send_json(401, {"error": "Unauthorized"}, {'WWW-Authenticate': 'Bearer'})
         
         token = auth_header[7:].strip()
-        secret = os.environ.get("TELEMETRY_SECRET_TOKEN", "")
-        if not hmac.compare_digest(token, secret):
+        target_user = _resolve_user_for_token(token)
+        if target_user is None:
             return self.send_json(401, {"error": "Unauthorized"}, {'WWW-Authenticate': 'Bearer'})
 
         # Stufe 3: Content-Type
@@ -196,7 +235,7 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json(400, {"error": "Bad Request - Invalid ISO-8601 timestamp"})
 
             # Speicherung
-            if not self.save_snapshot(payload):
+            if not self.save_snapshot(payload, target_user=target_user):
                 return self.send_json(500, {"error": "Internal Server Error during write"})
 
             self.send_json(200, {"status": "ok"})
@@ -252,19 +291,31 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
                 else "netcup_trade_journal.csv"
             )
 
-            if not self.save_journal(csv_content, target_filename=target_filename):
+            if not self.save_journal(csv_content, target_filename=target_filename, target_user=target_user):
                 return self.send_json(500, {"error": "Internal Server Error during write"})
 
             self.send_json(200, {"status": "ok"})
 
-    def save_snapshot(self, payload):
+    def save_snapshot(self, payload, target_user: str = "admin"):
+        clean_user = str(target_user or "admin").strip().lower()
+        if not re.match(r"^[a-z0-9_]{3,20}$", clean_user):
+            logging.error(f"Invalid target_user for snapshot: {target_user!r}")
+            return False
+
         test_dir = os.environ.get("_TEST_TARGET_DIR")
         if test_dir:
-            target_dir = test_dir
+            if clean_user == "admin":
+                target_dir = test_dir
+            else:
+                target_dir = os.path.join(test_dir, clean_user)
+                os.makedirs(target_dir, exist_ok=True)
         else:
             base_dir = os.path.dirname(os.path.abspath(__file__))
-            user = os.environ.get("TELEMETRY_TARGET_USER", "admin")
-            target_dir = os.path.join(base_dir, "users", user)
+            users_root = os.path.abspath(os.path.join(base_dir, "users"))
+            target_dir = os.path.abspath(os.path.join(users_root, clean_user))
+            if os.path.commonpath([users_root, target_dir]) != users_root or target_dir == users_root:
+                logging.error(f"Path traversal blocked for snapshot target_user: {clean_user!r}")
+                return False
             os.makedirs(target_dir, exist_ok=True)
             
         target_path = os.path.join(target_dir, "fleet_snapshot.json")
@@ -290,14 +341,26 @@ class TelemetryRequestHandler(BaseHTTPRequestHandler):
                     except:
                         pass
 
-    def save_journal(self, csv_content: str, target_filename: str = "netcup_trade_journal.csv") -> bool:
+    def save_journal(self, csv_content: str, target_filename: str = "netcup_trade_journal.csv", target_user: str = "admin") -> bool:
+        clean_user = str(target_user or "admin").strip().lower()
+        if not re.match(r"^[a-z0-9_]{3,20}$", clean_user):
+            logging.error(f"Invalid target_user for journal: {target_user!r}")
+            return False
+
         test_dir = os.environ.get("_TEST_TARGET_DIR")
         if test_dir:
-            target_dir = test_dir
+            if clean_user == "admin":
+                target_dir = test_dir
+            else:
+                target_dir = os.path.join(test_dir, clean_user)
+                os.makedirs(target_dir, exist_ok=True)
         else:
             base_dir = os.path.dirname(os.path.abspath(__file__))
-            user = os.environ.get("TELEMETRY_TARGET_USER", "admin")
-            target_dir = os.path.join(base_dir, "users", user)
+            users_root = os.path.abspath(os.path.join(base_dir, "users"))
+            target_dir = os.path.abspath(os.path.join(users_root, clean_user))
+            if os.path.commonpath([users_root, target_dir]) != users_root or target_dir == users_root:
+                logging.error(f"Path traversal blocked for journal target_user: {clean_user!r}")
+                return False
             os.makedirs(target_dir, exist_ok=True)
 
         target_path = os.path.join(target_dir, target_filename)
@@ -338,6 +401,11 @@ def run_self_test():
         os.environ["TELEMETRY_BIND_PORT"] = "0"
         os.environ["_TEST_TARGET_DIR"] = temp_dir
         
+        # Vorhandene Token-/Target-Env-Variablen (z. B. aus .env) für deterministischen Selbsttest isolieren
+        for env_key in list(os.environ.keys()):
+            if env_key == "TELEMETRY_SECRET_TOKEN" or env_key.startswith("TELEMETRY_SECRET_TOKEN_") or env_key == "TELEMETRY_TARGET_USER":
+                os.environ.pop(env_key, None)
+
         # Test 1: Fail Closed (Token missing)
         global TOKEN_VALID
         TOKEN_VALID = False
@@ -530,6 +598,68 @@ def run_self_test():
             with open(journal_target_path, 'r', encoding='utf-8', newline='') as jf:
                 assert jf.read() == valid_csv_content, "Primary journal content altered by Darwinex save"
 
+            # Test 12: Multi-Tenant-Token-Routing & Mandanten-Isolation
+            with open(snapshot_target_path, 'r', encoding='utf-8') as sf:
+                admin_snapshot_before = sf.read()
+            with open(journal_target_path, 'r', encoding='utf-8', newline='') as jf:
+                admin_journal_before = jf.read()
+
+            os.environ["TELEMETRY_SECRET_TOKEN_MURLI"] = "MURLI_VALID_TOKEN_1234567890123456"
+            os.environ["TELEMETRY_SECRET_TOKEN_SHORT"] = "too_short"
+            try:
+                conn.request("POST", "/api/telemetry/fleet", valid_payload, {"Content-Type": "application/json", "Authorization": "Bearer too_short"})
+                r = conn.getresponse()
+                assert r.status == 401, f"Short tenant token test failed (got {r.status})"
+                r.read()
+
+                murli_fleet_dict = {
+                    "schema_version": 1,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "node_origin": "netcup-murli",
+                    "accounts": {
+                        "murli_acc1": {
+                            "account_id": "MURLI_01",
+                            "currency": "EUR",
+                            "equity": 25000.0,
+                            "daily_buffer": 1000.0,
+                            "max_dd_buffer": 2500.0
+                        }
+                    }
+                }
+                murli_fleet_payload = json.dumps(murli_fleet_dict)
+                conn.request("POST", "/api/telemetry/fleet", murli_fleet_payload, {"Content-Type": "application/json", "Authorization": "Bearer MURLI_VALID_TOKEN_1234567890123456"})
+                r = conn.getresponse()
+                assert r.status == 200, f"Multi-tenant fleet test failed (got {r.status})"
+                r.read()
+
+                murli_snapshot_path = os.path.join(temp_dir, "murli", "fleet_snapshot.json")
+                assert os.path.exists(murli_snapshot_path), "Murli fleet snapshot file not saved"
+                with open(murli_snapshot_path, 'r', encoding='utf-8') as mf:
+                    assert json.load(mf) == murli_fleet_dict, "Murli fleet snapshot content mismatch"
+                with open(snapshot_target_path, 'r', encoding='utf-8') as sf:
+                    assert sf.read() == admin_snapshot_before, "Admin fleet snapshot altered by tenant write"
+
+                murli_journal_csv = "id,account_name,symbol,status\nM1,MURLI_ACC,GBPUSD=X,OPEN\n"
+                murli_journal_payload = json.dumps({
+                    "schema_version": 1,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "csv_content": murli_journal_csv
+                })
+                conn.request("POST", "/api/telemetry/journal", murli_journal_payload, {"Content-Type": "application/json", "Authorization": "Bearer MURLI_VALID_TOKEN_1234567890123456"})
+                r = conn.getresponse()
+                assert r.status == 200, f"Multi-tenant journal test failed (got {r.status})"
+                r.read()
+
+                murli_journal_path = os.path.join(temp_dir, "murli", "netcup_trade_journal.csv")
+                assert os.path.exists(murli_journal_path), "Murli journal file not saved"
+                with open(murli_journal_path, 'r', encoding='utf-8', newline='') as mjf:
+                    assert mjf.read() == murli_journal_csv, "Murli journal content mismatch"
+                with open(journal_target_path, 'r', encoding='utf-8', newline='') as jf:
+                    assert jf.read() == admin_journal_before, "Admin journal altered by tenant write"
+            finally:
+                os.environ.pop("TELEMETRY_SECRET_TOKEN_MURLI", None)
+                os.environ.pop("TELEMETRY_SECRET_TOKEN_SHORT", None)
+
             logging.info("All self-tests passed successfully.")
             sys.exit(0)
         except Exception as e:
@@ -545,11 +675,10 @@ if __name__ == '__main__':
     if "--self-test" in sys.argv:
         run_self_test()
     
-    secret = os.environ.get("TELEMETRY_SECRET_TOKEN", "")
-    if len(secret) >= 32:
+    if _has_valid_tokens():
         TOKEN_VALID = True
     else:
-        logging.critical("CRITICAL: TELEMETRY_SECRET_TOKEN is missing or less than 32 chars. POST requests will be rejected with 503.")
+        logging.critical("CRITICAL: No valid TELEMETRY_SECRET_TOKEN or TELEMETRY_SECRET_TOKEN_<USER> (>= 32 chars) configured. POST requests will be rejected with 503.")
 
     host = os.environ.get("TELEMETRY_BIND_HOST", "127.0.0.1")
     port = int(os.environ.get("TELEMETRY_BIND_PORT", "8502"))
